@@ -1,4 +1,5 @@
 <title>The Arena Grid</title>
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Bebas+Neue&family=IBM+Plex+Mono:wght@400;600&display=swap">
 <style>
   :root {
@@ -16,11 +17,67 @@
     color: var(--bone);
     font-family: "IBM Plex Mono", ui-monospace, monospace;
     overflow: hidden;
+    touch-action: none;
+    -webkit-user-select: none; user-select: none;
   }
-  #stage { position: fixed; inset: 0; display: block; }
+  #cam {
+    position: fixed; inset: 0; width: 100%; height: 100%;
+    object-fit: cover; z-index: 0; display: none;
+  }
+  body.ar #cam { display: block; }
+  #stage { position: fixed; inset: 0; display: block; z-index: 1; touch-action: none; }
+  /* ---- AR calibration bar ---- */
+  #arBar {
+    position: fixed; left: 0; right: 0; bottom: 20px; z-index: 3;
+    display: flex; flex-direction: column; align-items: center; gap: 10px;
+    text-align: center; padding: 0 16px;
+  }
+  #arBar.hidden { display: none; }
+  #arBar .tip {
+    font-size: 11px; letter-spacing: 2px; text-transform: uppercase; color: var(--bone);
+    background: rgba(10,12,16,.75); padding: 6px 14px; border-radius: 3px;
+    border: 1px solid rgba(255,201,61,.4);
+  }
+  #arBar .row { display: flex; gap: 10px; }
+  #arBar button {
+    font-family: "Bebas Neue", "Arial Narrow", sans-serif;
+    font-size: 20px; letter-spacing: 3px; border: none; border-radius: 3px;
+    padding: 10px 26px 8px; cursor: pointer;
+  }
+  #arStart { background: var(--amber); color: var(--ground); box-shadow: 0 0 22px rgba(255,201,61,.35); }
+  #arCancel { background: rgba(10,12,16,.8); color: var(--dim); border: 1px solid rgba(233,229,218,.25) !important; }
+  /* ---- Touch controls ---- */
+  #stick {
+    position: fixed; left: 22px; bottom: 26px; z-index: 3;
+    width: 124px; height: 124px; border-radius: 50%;
+    background: rgba(233,229,218,.07); border: 1.5px solid rgba(233,229,218,.3);
+    display: none; touch-action: none;
+  }
+  #knob {
+    position: absolute; left: 50%; top: 50%; width: 52px; height: 52px;
+    border-radius: 50%; background: rgba(255,201,61,.85);
+    transform: translate(-50%,-50%); box-shadow: 0 2px 10px rgba(0,0,0,.5);
+  }
+  #jumpBtn {
+    position: fixed; right: 26px; bottom: 44px; z-index: 3;
+    width: 86px; height: 86px; border-radius: 50%;
+    font-family: "Bebas Neue", "Arial Narrow", sans-serif;
+    font-size: 19px; letter-spacing: 2px;
+    background: rgba(255,49,41,.85); color: var(--bone); border: none;
+    box-shadow: 0 2px 14px rgba(0,0,0,.5); display: none; touch-action: none;
+  }
+  #pauseBtn {
+    position: fixed; right: 20px; top: 50%; z-index: 3;
+    width: 44px; height: 44px; border-radius: 50%;
+    background: rgba(10,12,16,.7); color: var(--bone);
+    border: 1px solid rgba(233,229,218,.3); font-size: 14px;
+    display: none; touch-action: none;
+  }
+  body.touch-live #stick, body.touch-live #jumpBtn, body.touch-live #pauseBtn { display: block; }
+  /* ---- HUD ---- */
   /* ---- HUD ---- */
   #hud {
-    position: fixed; top: 0; left: 0; right: 0;
+    position: fixed; top: 0; left: 0; right: 0; z-index: 2;
     display: flex; justify-content: space-between; align-items: flex-start;
     padding: 14px 20px; pointer-events: none;
   }
@@ -50,7 +107,7 @@
   }
   /* ---- Pause ---- */
   #pause {
-    position: fixed; inset: 0; display: flex; align-items: center; justify-content: center;
+    position: fixed; inset: 0; z-index: 4; display: flex; align-items: center; justify-content: center;
     background: rgba(6,7,10,.6); backdrop-filter: blur(2px);
   }
   #pause.hidden { display: none; }
@@ -63,7 +120,7 @@
   .pause-hint { font-size: 12px; letter-spacing: 3px; color: var(--dim); text-transform: uppercase; }
   /* ---- Pattern announcement ---- */
   #announce {
-    position: fixed; top: 16%; left: 0; right: 0;
+    position: fixed; top: 16%; left: 0; right: 0; z-index: 2;
     text-align: center; pointer-events: none; opacity: 0;
   }
   #announce .pat-name {
@@ -85,11 +142,17 @@
   }
   /* ---- Overlay screens ---- */
   #overlay {
-    position: fixed; inset: 0; display: flex; flex-direction: column;
+    position: fixed; inset: 0; z-index: 5; display: flex; flex-direction: column;
     align-items: center; justify-content: center; gap: 18px;
     background: rgba(6,7,10,.78); backdrop-filter: blur(3px);
     text-align: center; padding: 24px;
   }
+  #overlay .btn-row { display: flex; gap: 12px; flex-wrap: wrap; justify-content: center; }
+  #overlay button.secondary {
+    background: rgba(233,229,218,.1); color: var(--bone);
+    border: 1px solid rgba(233,229,218,.35); box-shadow: none;
+  }
+  #arErr { color: var(--red); font-size: 12px; max-width: 46ch; display: none; }
   #overlay.hidden { display: none; }
   #overlay h1 {
     font-family: "Bebas Neue", "Arial Narrow", sans-serif;
@@ -120,7 +183,20 @@
   }
 </style>
 
+<video id="cam" playsinline autoplay muted></video>
 <canvas id="stage"></canvas>
+
+<div id="arBar" class="hidden">
+  <span class="tip">point your camera at the floor · drag the corners to fit</span>
+  <div class="row">
+    <button id="arStart">Start Match</button>
+    <button id="arCancel">Cancel</button>
+  </div>
+</div>
+
+<div id="stick"><div id="knob"></div></div>
+<button id="jumpBtn">JUMP</button>
+<button id="pauseBtn">❚❚</button>
 
 <div id="hud">
   <div>
@@ -155,7 +231,11 @@
     <span class="g">Falling orbs</span> are worth a single point — survival is about dodging,
     not farming. Shoulder rivals into the fire; last athlete standing takes the arena.
   </p>
-  <button id="startBtn">Enter the Arena</button>
+  <div class="btn-row">
+    <button id="startBtn">Enter the Arena</button>
+    <button id="arBtn" class="secondary">AR Mode 📷</button>
+  </div>
+  <p id="arErr"></p>
 </div>
 
 <script>
@@ -195,6 +275,157 @@
     oy = (innerHeight - ROWS * tile) / 2 + 20;
   }
   addEventListener("resize", resize); resize();
+
+  // =====================================================================
+  //  AR MODE — camera feed + a projective mapping of the arena onto the
+  //  floor quadrilateral the user marks on screen. Game logic is untouched:
+  //  it runs in flat "arena space" and only the renderer projects it.
+  // =====================================================================
+  const cam = document.getElementById("cam");
+  const arBar = document.getElementById("arBar");
+  const arErr = document.getElementById("arErr");
+  let arMode = false, arCalibrating = false, Hm = null, corners = null, camStream = null;
+
+  function defaultCorners() {
+    const w = innerWidth, h = innerHeight;
+    return [ // a floor-ish trapezoid: narrow at top (far), wide at bottom (near)
+      { x: w * 0.28, y: h * 0.34 }, { x: w * 0.72, y: h * 0.34 },
+      { x: w * 0.94, y: h * 0.88 }, { x: w * 0.06, y: h * 0.88 },
+    ];
+  }
+  function computeH() { // unit square (TL,TR,BR,BL) -> corners, Heckbert's method
+    const [p0, p1, p2, p3] = corners;
+    const sx = p0.x - p1.x + p2.x - p3.x, sy = p0.y - p1.y + p2.y - p3.y;
+    let a, b, c, d, e, f, g, h;
+    if (Math.abs(sx) < 1e-6 && Math.abs(sy) < 1e-6) {
+      a = p1.x - p0.x; b = p3.x - p0.x; c = p0.x;
+      d = p1.y - p0.y; e = p3.y - p0.y; f = p0.y; g = 0; h = 0;
+    } else {
+      const dx1 = p1.x - p2.x, dx2 = p3.x - p2.x, dy1 = p1.y - p2.y, dy2 = p3.y - p2.y;
+      const den = dx1 * dy2 - dx2 * dy1;
+      g = (sx * dy2 - sy * dx2) / den;
+      h = (dx1 * sy - dy1 * sx) / den;
+      a = p1.x - p0.x + g * p1.x; b = p3.x - p0.x + h * p3.x; c = p0.x;
+      d = p1.y - p0.y + g * p1.y; e = p3.y - p0.y + h * p3.y; f = p0.y;
+    }
+    Hm = [a, b, c, d, e, f, g, h];
+  }
+  // arena coords -> screen coords (+ local scale factor k)
+  function toScreen(x, y) {
+    if (!arMode || !Hm) return { x, y, k: 1 };
+    const u = (x - ox) / (COLS * tile), v = (y - oy) / (ROWS * tile);
+    const w = Hm[6] * u + Hm[7] * v + 1;
+    const X = (Hm[0] * u + Hm[1] * v + Hm[2]) / w;
+    const Y = (Hm[3] * u + Hm[4] * v + Hm[5]) / w;
+    const du = 0.01;
+    const w2 = Hm[6] * (u + du) + Hm[7] * v + 1;
+    const X2 = (Hm[0] * (u + du) + Hm[1] * v + Hm[2]) / w2;
+    const Y2 = (Hm[3] * (u + du) + Hm[4] * v + Hm[5]) / w2;
+    return { x: X, y: Y, k: Math.hypot(X2 - X, Y2 - Y) / (du * COLS * tile) };
+  }
+
+  async function startAR() {
+    arErr.style.display = "none";
+    if (!camStream) {
+      if (!navigator.mediaDevices?.getUserMedia) {
+        arErr.textContent = "No camera API in this browser. If you're inside an embedded viewer, open this page in its own browser tab.";
+        arErr.style.display = "block";
+        return;
+      }
+      try {
+        camStream = await navigator.mediaDevices.getUserMedia({
+          video: { facingMode: "environment" }, audio: false,
+        });
+      } catch (err) {
+        arErr.textContent = "Camera unavailable (" + err.name + "). If you're inside an embedded viewer, open this page in its own browser tab and allow camera access.";
+        arErr.style.display = "block";
+        return;
+      }
+    }
+    cam.srcObject = camStream;
+    document.body.classList.add("ar");
+    arMode = true; arCalibrating = true;
+    corners = defaultCorners(); computeH();
+    overlay.classList.add("hidden");
+    arBar.classList.remove("hidden");
+  }
+  function stopAR() {
+    if (camStream) { camStream.getTracks().forEach(t => t.stop()); camStream = null; }
+    cam.srcObject = null;
+    document.body.classList.remove("ar");
+    arMode = false; arCalibrating = false; Hm = null;
+  }
+  document.getElementById("arBtn").addEventListener("click", startAR);
+  document.getElementById("arCancel").addEventListener("click", () => {
+    stopAR(); arBar.classList.add("hidden"); overlay.classList.remove("hidden");
+  });
+  document.getElementById("arStart").addEventListener("click", () => {
+    arCalibrating = false; arBar.classList.add("hidden");
+    reset(); paused = false; running = true;
+    if (hasTouch) document.body.classList.add("touch-live");
+  });
+
+  // drag the quad corners during calibration (touch or mouse)
+  let dragIdx = -1;
+  canvas.addEventListener("pointerdown", e => {
+    if (!arCalibrating || !corners) return;
+    let bi = -1, bd = 1e9;
+    corners.forEach((p, i) => {
+      const d = Math.hypot(p.x - e.clientX, p.y - e.clientY);
+      if (d < bd) { bd = d; bi = i; }
+    });
+    if (bd < 70) { dragIdx = bi; canvas.setPointerCapture(e.pointerId); }
+  });
+  canvas.addEventListener("pointermove", e => {
+    if (dragIdx < 0 || !arCalibrating) return;
+    corners[dragIdx] = {
+      x: Math.min(innerWidth - 4, Math.max(4, e.clientX)),
+      y: Math.min(innerHeight - 4, Math.max(4, e.clientY)),
+    };
+    computeH();
+  });
+  addEventListener("pointerup", () => dragIdx = -1);
+
+  // =====================================================================
+  //  Touch controls — virtual joystick + jump + pause
+  // =====================================================================
+  const joy = { x: 0, y: 0, on: false };
+  const stick = document.getElementById("stick");
+  const knob = document.getElementById("knob");
+  const hasTouch = "ontouchstart" in window || navigator.maxTouchPoints > 0;
+  function stickHandler(e) {
+    e.preventDefault();
+    const rect = stick.getBoundingClientRect();
+    const t = e.touches ? e.touches[0] : e;
+    let dx = t.clientX - (rect.left + rect.width / 2);
+    let dy = t.clientY - (rect.top + rect.height / 2);
+    const m = Math.hypot(dx, dy), max = rect.width / 2 - 10;
+    if (m > max) { dx *= max / m; dy *= max / m; }
+    knob.style.transform = `translate(calc(-50% + ${dx}px), calc(-50% + ${dy}px))`;
+    const n = Math.hypot(dx, dy);
+    joy.on = n > 6;
+    joy.x = n > 0 ? dx / max : 0;
+    joy.y = n > 0 ? dy / max : 0;
+  }
+  function stickEnd(e) {
+    e.preventDefault();
+    joy.on = false; joy.x = joy.y = 0;
+    knob.style.transform = "translate(-50%,-50%)";
+  }
+  stick.addEventListener("touchstart", stickHandler, { passive: false });
+  stick.addEventListener("touchmove", stickHandler, { passive: false });
+  stick.addEventListener("touchend", stickEnd, { passive: false });
+  stick.addEventListener("touchcancel", stickEnd, { passive: false });
+  document.getElementById("jumpBtn").addEventListener("touchstart", e => {
+    e.preventDefault();
+    if (running && !paused) tryJump(athletes[0]);
+  }, { passive: false });
+  function togglePause() {
+    if (!running) return;
+    paused = !paused;
+    document.getElementById("pause").classList.toggle("hidden", !paused);
+  }
+  document.getElementById("pauseBtn").addEventListener("click", togglePause);
 
   // =====================================================================
   //  PATTERN LIBRARY — each pattern is a pure function f(c, r, t) -> bool
@@ -627,10 +858,13 @@
     const SPEED = tile * 4.2;
     let dx = 0, dy = 0;
     if (!a.ai) {
-      if (keys["w"] || keys["arrowup"]) dy -= 1;
-      if (keys["s"] || keys["arrowdown"]) dy += 1;
-      if (keys["a"] || keys["arrowleft"]) dx -= 1;
-      if (keys["d"] || keys["arrowright"]) dx += 1;
+      if (joy.on) { dx = joy.x; dy = joy.y; }
+      else {
+        if (keys["w"] || keys["arrowup"]) dy -= 1;
+        if (keys["s"] || keys["arrowdown"]) dy += 1;
+        if (keys["a"] || keys["arrowleft"]) dx -= 1;
+        if (keys["d"] || keys["arrowright"]) dx += 1;
+      }
     } else {
       a.think -= dt;
       const here = tileAt(a.x, a.y);
@@ -788,77 +1022,135 @@
   }
 
   // ---- Render ----
+  function quad(x, y, w, h) { // arena-space rect -> projected path
+    const p0 = toScreen(x, y), p1 = toScreen(x + w, y), p2 = toScreen(x + w, y + h), p3 = toScreen(x, y + h);
+    ctx.beginPath();
+    ctx.moveTo(p0.x, p0.y); ctx.lineTo(p1.x, p1.y); ctx.lineTo(p2.x, p2.y); ctx.lineTo(p3.x, p3.y);
+    ctx.closePath();
+    return p0;
+  }
+  function pline(x1, y1, x2, y2) {
+    const a = toScreen(x1, y1), b = toScreen(x2, y2);
+    ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y);
+  }
   function draw() {
     ctx.save();
     if (shakeT > 0) ctx.translate((Math.random()-0.5)*5, (Math.random()-0.5)*5);
-    ctx.fillStyle = "#0a0c10";
-    ctx.fillRect(-10, -10, innerWidth + 20, innerHeight + 20);
+    if (arMode) {
+      ctx.clearRect(-10, -10, innerWidth + 20, innerHeight + 20);
+    } else {
+      ctx.fillStyle = "#0a0c10";
+      ctx.fillRect(-10, -10, innerWidth + 20, innerHeight + 20);
+    }
+    const AL = arMode ? 0.8 : 1; // hazards stay strong in AR, idle floor goes see-through
 
     // floor
     for (let r = 0; r < ROWS; r++) for (let c = 0; c < COLS; c++) {
       const t = tiles[r * COLS + c];
       const x = ox + c * tile, y = oy + r * tile, g = 1.5;
+      const kT = toScreen(x + tile/2, y + tile/2).k;
       if (t.phase === "warn") {
         // distant warnings stay faint amber; the tile only runs hot right before ignition
         const soon = t.soon || 0.25;
-        const heat = soon * soon; // keep early warnings visually far from red
+        const heat = soon * soon;
         const pulse = 0.45 + 0.55 * Math.abs(Math.sin(t.t * (6 + 8 * heat)));
         const G = Math.round(201 - 100 * heat), B = Math.round(61 - 35 * heat);
-        ctx.fillStyle = `rgba(255,${G},${B},${0.08 + (0.18 + 0.4 * heat) * pulse})`;
-        ctx.fillRect(x + g, y + g, tile - g * 2, tile - g * 2);
+        quad(x + g, y + g, tile - g * 2, tile - g * 2);
+        ctx.fillStyle = `rgba(255,${G},${B},${(0.08 + (0.18 + 0.4 * heat) * pulse) * AL + (arMode ? 0.1 : 0)})`;
+        ctx.fill();
+        quad(x + 3, y + 3, tile - 6, tile - 6);
         ctx.strokeStyle = `rgba(255,${G + 20},${B + 40},${(0.35 + 0.65 * heat) * pulse})`;
-        ctx.lineWidth = 1.5 + 1.5 * heat;
-        ctx.strokeRect(x + 3, y + 3, tile - 6, tile - 6);
+        ctx.lineWidth = (1.5 + 1.5 * heat) * kT;
+        ctx.stroke();
       } else if (t.phase === "burn") {
         const flare = t.t < 0.15 ? 1 : 0.75 + 0.25 * Math.sin(t.t * 14);
-        ctx.fillStyle = "#6e0e0a";
-        ctx.fillRect(x + g, y + g, tile - g * 2, tile - g * 2);
+        quad(x + g, y + g, tile - g * 2, tile - g * 2);
+        ctx.fillStyle = arMode ? `rgba(110,14,10,0.6)` : "#6e0e0a";
+        ctx.fill();
         ctx.fillStyle = `rgba(255,49,41,${0.55 * flare})`;
-        ctx.fillRect(x + g, y + g, tile - g * 2, tile - g * 2);
+        ctx.fill();
         ctx.strokeStyle = `rgba(255,120,90,${0.5 * flare})`;
-        ctx.lineWidth = 1.5;
+        ctx.lineWidth = 1.5 * kT;
         ctx.beginPath();
-        ctx.moveTo(x + 6, y + 6); ctx.lineTo(x + tile - 6, y + tile - 6);
-        ctx.moveTo(x + tile - 6, y + 6); ctx.lineTo(x + 6, y + tile - 6);
+        pline(x + 6, y + 6, x + tile - 6, y + tile - 6);
+        pline(x + tile - 6, y + 6, x + 6, y + tile - 6);
         ctx.stroke();
       } else {
-        ctx.fillStyle = "#12161c";
-        ctx.fillRect(x + g, y + g, tile - g * 2, tile - g * 2);
-        ctx.fillStyle = "rgba(90,110,140,0.05)";
-        ctx.fillRect(x + g, y + g, tile - g * 2, (tile - g * 2) * 0.35);
+        quad(x + g, y + g, tile - g * 2, tile - g * 2);
+        if (arMode) {
+          // in AR the idle floor is the real floor: just a faint grid etching
+          ctx.fillStyle = "rgba(18,22,28,0.12)";
+          ctx.fill();
+          ctx.strokeStyle = "rgba(233,229,218,0.22)";
+          ctx.lineWidth = 1 * kT;
+          ctx.stroke();
+        } else {
+          ctx.fillStyle = "#12161c";
+          ctx.fill();
+          quad(x + g, y + g, tile - g * 2, (tile - g * 2) * 0.35);
+          ctx.fillStyle = "rgba(90,110,140,0.05)";
+          ctx.fill();
+        }
       }
     }
-    // vignette
-    const v = ctx.createRadialGradient(innerWidth/2, innerHeight/2, innerHeight*0.3, innerWidth/2, innerHeight/2, innerHeight*0.85);
-    v.addColorStop(0, "rgba(0,0,0,0)"); v.addColorStop(1, "rgba(0,0,0,0.55)");
-    ctx.fillStyle = v; ctx.fillRect(0, 0, innerWidth, innerHeight);
+    // vignette (classic only — in AR the room provides the atmosphere)
+    if (!arMode) {
+      const v = ctx.createRadialGradient(innerWidth/2, innerHeight/2, innerHeight*0.3, innerWidth/2, innerHeight/2, innerHeight*0.85);
+      v.addColorStop(0, "rgba(0,0,0,0)"); v.addColorStop(1, "rgba(0,0,0,0.55)");
+      ctx.fillStyle = v; ctx.fillRect(0, 0, innerWidth, innerHeight);
+    }
+
+    // AR calibration: show the quad + handles over the live grid preview
+    if (arCalibrating && corners) {
+      ctx.strokeStyle = "rgba(255,201,61,0.9)";
+      ctx.lineWidth = 2.5;
+      ctx.beginPath();
+      ctx.moveTo(corners[0].x, corners[0].y);
+      for (let i = 1; i < 4; i++) ctx.lineTo(corners[i].x, corners[i].y);
+      ctx.closePath(); ctx.stroke();
+      for (const p of corners) {
+        ctx.fillStyle = "rgba(255,201,61,0.25)";
+        ctx.beginPath(); ctx.arc(p.x, p.y, 26, 0, 7); ctx.fill();
+        ctx.fillStyle = "#ffc93d";
+        ctx.beginPath(); ctx.arc(p.x, p.y, 7, 0, 7); ctx.fill();
+      }
+      ctx.restore();
+      return; // no entities during calibration
+    }
 
     // orbs
     for (const o of orbs) {
-      const fallY = o.y - o.drop * o.drop * innerHeight * 0.6;
+      const P = toScreen(o.x, o.y);
+      const dropPx = o.drop * o.drop * (arMode ? P.k * tile * 8 : innerHeight * 0.6);
+      const fallY = P.y - dropPx;
       ctx.fillStyle = `rgba(255,217,119,${0.12 * (1 - o.drop)})`;
-      ctx.beginPath(); ctx.ellipse(o.x, o.y, tile * 0.3, tile * 0.12, 0, 0, 7); ctx.fill();
-      const bob = o.drop === 0 ? Math.sin(o.age * 4) * 3 : 0;
-      const rr = tile * 0.16;
-      const glow = ctx.createRadialGradient(o.x, fallY + bob, 1, o.x, fallY + bob, rr * 3);
+      ctx.beginPath(); ctx.ellipse(P.x, P.y, tile * 0.3 * P.k, tile * 0.12 * P.k, 0, 0, 7); ctx.fill();
+      const bob = o.drop === 0 ? Math.sin(o.age * 4) * 3 * P.k : 0;
+      const rr = Math.max(3, tile * 0.16 * P.k);
+      const glow = ctx.createRadialGradient(P.x, fallY + bob, 1, P.x, fallY + bob, rr * 3);
       glow.addColorStop(0, "rgba(255,217,119,0.9)");
       glow.addColorStop(1, "rgba(255,217,119,0)");
       ctx.fillStyle = glow;
-      ctx.beginPath(); ctx.arc(o.x, fallY + bob, rr * 3, 0, 7); ctx.fill();
+      ctx.beginPath(); ctx.arc(P.x, fallY + bob, rr * 3, 0, 7); ctx.fill();
       ctx.fillStyle = "#ffe9ad";
-      ctx.beginPath(); ctx.arc(o.x, fallY + bob, rr, 0, 7); ctx.fill();
+      ctx.beginPath(); ctx.arc(P.x, fallY + bob, rr, 0, 7); ctx.fill();
     }
 
-    // athletes
-    for (const a of athletes) {
+    // athletes (painter's order in AR: farther up-screen draws first)
+    const drawOrder = arMode
+      ? [...athletes].sort((p, q) => toScreen(p.x, p.y).y - toScreen(q.x, q.y).y)
+      : athletes;
+    for (const a of drawOrder) {
       const u = tile / 48;
       const hurtNow = a.hurt > 0;
       const jx = hurtNow && !reducedMotion ? (Math.random()-0.5)*4 : 0;
       const jy = hurtNow && !reducedMotion ? (Math.random()-0.5)*4 : 0;
       // jump arc: 0 on the ground, 1 at the top of the hop
       const air = a.jump > 0 ? Math.sin(Math.PI * (1 - a.jump / JUMP_DUR)) : 0;
+      const P = toScreen(a.x + jx, a.y + jy);
       ctx.save();
-      ctx.translate(a.x + jx, a.y + jy);
+      ctx.translate(P.x, P.y);
+      ctx.scale(P.k, P.k);
       if (!a.alive) { ctx.globalAlpha = 1 - a.collapse * 0.6; ctx.rotate(a.collapse * 1.6); ctx.scale(1, 1 - a.collapse * 0.35); }
       // pain aura
       if (hurtNow && a.alive) {
@@ -893,24 +1185,25 @@
       ctx.beginPath(); ctx.arc(2 * u, 0, 7.5 * u, 2.2, 4.1); ctx.stroke();
       ctx.restore();
       // name tag
-      ctx.font = `600 ${Math.max(9, tile * 0.16)}px "IBM Plex Mono", monospace`;
+      ctx.font = `600 ${Math.max(9, tile * 0.16 * P.k)}px "IBM Plex Mono", monospace`;
       ctx.textAlign = "center";
       ctx.fillStyle = a.alive ? "rgba(233,229,218,0.85)" : "rgba(233,229,218,0.3)";
-      ctx.fillText(a.name, a.x, a.y - tile * 0.45);
+      ctx.fillText(a.name, P.x, P.y - tile * 0.45 * P.k);
     }
 
     // particles: damage numbers & rings
     for (const p of particles) {
       const u = p.age / p.life;
+      const P = toScreen(p.x, p.y);
       if (p.kind === "dmg") {
-        ctx.font = `600 ${Math.max(11, tile * 0.22)}px "IBM Plex Mono", monospace`;
+        ctx.font = `600 ${Math.max(11, tile * 0.22 * P.k)}px "IBM Plex Mono", monospace`;
         ctx.textAlign = "center";
         ctx.fillStyle = p.good ? `rgba(255,217,119,${1 - u})` : `rgba(255,80,60,${1 - u})`;
-        ctx.fillText(p.text, p.x, p.y - u * tile * 0.7);
+        ctx.fillText(p.text, P.x, P.y - u * tile * 0.7 * P.k);
       } else if (p.kind === "ring") {
         ctx.strokeStyle = `rgba(${p.color},${(1 - u) * 0.8})`;
-        ctx.lineWidth = 2.5 * (1 - u) + 0.5;
-        ctx.beginPath(); ctx.arc(p.x, p.y, tile * (0.2 + u * 0.75), 0, 7); ctx.stroke();
+        ctx.lineWidth = (2.5 * (1 - u) + 0.5) * P.k;
+        ctx.beginPath(); ctx.arc(P.x, P.y, tile * (0.2 + u * 0.75) * P.k, 0, 7); ctx.stroke();
       }
     }
     ctx.restore();
@@ -936,12 +1229,15 @@
     requestAnimationFrame(frame);
   }
 
+  // "Run It Back" after an AR match restarts on the same calibrated floor;
+  // the AR Mode button always goes through calibration again.
   document.getElementById("startBtn").addEventListener("click", () => {
     reset();
     overlay.classList.add("hidden");
     document.getElementById("pause").classList.add("hidden");
     paused = false;
     running = true;
+    if (hasTouch) document.body.classList.add("touch-live");
   });
 
   reset();
