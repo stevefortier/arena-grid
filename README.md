@@ -29,6 +29,10 @@ Tap **🎯** and then tap any physical object in view (a doll, a toy) — the tr
 
 Tap **🧍** to make a *person* the controller: MoveNet pose estimation (TensorFlow.js, loaded on demand — needs this hosted page, not an embedded copy) tracks their skeleton, and the player position is the midpoint between their two ankles. Point the phone at a friend standing in the arena and let the floor hunt them. This is the model for the end-game setup: projectors drawing the tiles on a real floor, with actual people as the athletes.
 
+## LAN multiplayer
+
+In AR mode, the host taps **📡** to open a session and gets a 4-letter code plus a join link. Friends on the same network open the link (or tap **Join LAN 🔗** and enter the code): the connection is WebRTC peer-to-peer — on a shared LAN the video and game data flow device-to-device. Every joiner sees the host's live AR camera view with the game projected on it, taps *their own* doll (or their shoes) on that view to claim an athlete, and from then on that physical object is their ground-truth position. A joining phone can go into **pocket mode (👖)**: the screen stays awake and the phone vibrates — short buzz on a yellow warning tile, long buzz in the fire (Android; iPhones don't expose web vibration, so the full-screen color alarm does the job). Up to three joiners plus the host.
+
 ## Tech
 
 No build, no dependencies — one `index.html` with canvas 2D. Each floor pattern is a pure function `f(col, row, t) → burning?`; the yellow warnings are derived by sampling the pattern up to one second into the future, and an early-release rule guarantees the next safe zone opens before the current one ignites. AR mode is a projective homography (camera feed + user-marked floor quad); the game logic itself always runs in flat arena space.

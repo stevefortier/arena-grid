@@ -73,8 +73,36 @@
   }
   #snapBtn { top: calc(50% + 112px); }
   #humanBtn { top: calc(50% + 168px); }
-  #snapBtn.on, #humanBtn.on { border-color: var(--amber); box-shadow: 0 0 12px rgba(255,201,61,.4); }
-  body.ar #objBtn, body.ar #snapBtn, body.ar #humanBtn { display: block; }
+  #hostBtn { top: calc(50% - 112px); }
+  #snapBtn.on, #humanBtn.on, #hostBtn.on { border-color: var(--amber); box-shadow: 0 0 12px rgba(255,201,61,.4); }
+  body.ar #objBtn, body.ar #snapBtn, body.ar #humanBtn, body.ar #hostBtn { display: block; }
+  body.net-joiner #objBtn, body.net-joiner #snapBtn, body.net-joiner #humanBtn,
+  body.net-joiner #hostBtn, body.net-joiner #pauseBtn { display: none !important; }
+  #pocketBtn { position: fixed; right: 20px; top: calc(50% - 112px); z-index: 3;
+    width: 44px; height: 44px; border-radius: 50%;
+    background: rgba(10,12,16,.7); color: var(--bone);
+    border: 1px solid rgba(233,229,218,.3); font-size: 17px; display: none; touch-action: none; }
+  #netPill {
+    position: fixed; top: 118px; left: 50%; transform: translateX(-50%); z-index: 3;
+    max-width: 92vw; text-align: center;
+    font-size: 10px; letter-spacing: 1.5px; text-transform: uppercase;
+    color: #9fc8e8; background: rgba(10,12,16,.78);
+    border: 1px solid rgba(94,200,229,.4); border-radius: 999px;
+    padding: 4px 14px; pointer-events: none; white-space: normal;
+  }
+  #netPill.weak { color: var(--amber); border-color: rgba(255,201,61,.5); }
+  #netPill.hidden { display: none; }
+  #pocket {
+    position: fixed; inset: 0; z-index: 20;
+    display: flex; align-items: center; justify-content: center;
+    background: #0a120c; transition: background .15s;
+    text-align: center; padding: 24px;
+  }
+  #pocket.hidden { display: none; }
+  #pocketTxt {
+    font-family: "Bebas Neue", "Arial Narrow", sans-serif;
+    font-size: clamp(30px, 8vw, 54px); letter-spacing: 5px; color: var(--bone);
+  }
   /* ---- Touch controls ---- */
   #stick {
     position: fixed; left: 22px; bottom: 26px; z-index: 3;
@@ -228,6 +256,10 @@
 <button id="objBtn">🎯</button>
 <button id="snapBtn" title="toggle chase / snap">🏃</button>
 <button id="humanBtn" title="track a person">🧍</button>
+<button id="hostBtn" title="host a LAN session">📡</button>
+<button id="pocketBtn" title="pocket mode">👖</button>
+<div id="netPill" class="hidden"></div>
+<div id="pocket" class="hidden"><div id="pocketTxt"></div></div>
 
 <div id="stick"><div id="knob"></div></div>
 <button id="jumpBtn">JUMP</button>
@@ -269,6 +301,7 @@
   <div class="btn-row">
     <button id="startBtn">Enter the Arena</button>
     <button id="arBtn" class="secondary">AR Mode 📷</button>
+    <button id="joinBtn" class="secondary">Join LAN 🔗</button>
   </div>
   <p id="arErr"></p>
 </div>
@@ -410,9 +443,24 @@
   let dragIdx = -1;
   canvas.addEventListener("pointerdown", e => {
     // picking a physical object to control with takes precedence
-    if (arMode && objState === "picking") {
+    if (arMode && hostPicking) {
       const Mi = m3inv(procToScreenMat());
-      if (Mi) { pendingPick = m3pt(Mi, e.clientX, e.clientY); }
+      if (Mi) {
+        const p = m3pt(Mi, e.clientX, e.clientY);
+        pendingPicks.push({ x: p.x, y: p.y, athleteIdx: 0 });
+        hostPicking = false;
+      }
+      return;
+    }
+    // a LAN joiner taps their own controller on the host's feed
+    if (net.role === "joiner" && net.mySlot >= 0 && !net.picked) {
+      const vw = cam.videoWidth, vh = cam.videoHeight;
+      if (vw) {
+        const s = Math.max(innerWidth / vw, innerHeight / vh);
+        const vx = (e.clientX - (innerWidth - vw * s) / 2) / s;
+        const vy = (e.clientY - (innerHeight - vh * s) / 2) / s;
+        net.hostConn?.send({ t: "pick", vx, vy });
+      }
       return;
     }
     if (!arCalibrating || !corners) return;
@@ -757,13 +805,18 @@
   let objSnap = false;           // false: athlete chases the object; true: the
                                  // object's position IS the athlete's (ground
                                  // truth — the projector/real-players setup)
-  let objState = "off", objPos = null, objPrevPos = null, objMiss = 0, pendingPick = null;
-  let objTpl = null, objTpl0 = null, objTplMean = 0, objTplNorm = 1, objTpl0Mean = 0, objTpl0Norm = 1;
+  // MULTI-TRACKER: one independent NCC tracker per athlete slot, so every
+  // LAN player can bind their own physical doll (or their own shoes)
+  let trackers = [];             // per entry: {athleteIdx, state, pos, prev, tpl, tpl0, tm, tn, t0m, t0n, miss}
+  let pendingPicks = [];         // {x, y, athleteIdx} in proc coords
+  let hostPicking = false;       // the host's own 🎯 pick flow (athlete 0)
   const objPill = document.getElementById("objPill");
 
+  const trackerFor = idx => trackers.find(t => t && t.athleteIdx === idx);
+  const trackerState = idx => { const t = trackerFor(idx); return t ? t.state : "off"; };
+  function removeTracker(idx) { trackers = trackers.filter(t => t.athleteIdx !== idx); }
   function resetObject() {
-    objState = "off"; objPos = null; objPrevPos = null; objMiss = 0;
-    pendingPick = null; objTpl = null; objTpl0 = null;
+    trackers = []; pendingPicks = []; hostPicking = false;
     updateObjUI();
   }
   function samplePatch(img, cx, cy, out) {
@@ -795,66 +848,73 @@
   }
   function objTrack(cur) {
     const img = cur[0];
-    if (pendingPick) {
-      const x = Math.min(img.w - OT - 3, Math.max(OT + 2, pendingPick.x));
-      const y = Math.min(img.h - OT - 3, Math.max(OT + 2, pendingPick.y));
-      objTpl = new Float32Array(objBuf.length);
-      objTpl0 = new Float32Array(objBuf.length);
-      samplePatch(img, x, y, objTpl);
-      objTpl0.set(objTpl);
-      let st = patchStats(objTpl);
-      objTplMean = objTpl0Mean = st.mean; objTplNorm = objTpl0Norm = st.norm;
-      objPos = { x, y }; objPrevPos = { x, y };
-      objState = "locked"; objMiss = 0; pendingPick = null;
+    for (const pick of pendingPicks) {
+      const x = Math.min(img.w - OT - 3, Math.max(OT + 2, pick.x));
+      const y = Math.min(img.h - OT - 3, Math.max(OT + 2, pick.y));
+      removeTracker(pick.athleteIdx); // re-pick replaces the old binding
+      const tpl = new Float32Array(objBuf.length), tpl0 = new Float32Array(objBuf.length);
+      samplePatch(img, x, y, tpl);
+      tpl0.set(tpl);
+      const st = patchStats(tpl);
+      trackers.push({
+        athleteIdx: pick.athleteIdx, state: "locked", miss: 0,
+        pos: { x, y }, prev: { x, y },
+        tpl, tpl0, tm: st.mean, tn: st.norm, t0m: st.mean, t0n: st.norm,
+      });
       updateObjUI();
-      return;
     }
-    if (!objTpl || (objState !== "locked" && objState !== "lost")) return;
-    // motion-predicted search center
-    const pvx = objPos.x - objPrevPos.x, pvy = objPos.y - objPrevPos.y;
-    const pcx = Math.min(img.w - OT - 3, Math.max(OT + 2, objPos.x + pvx * 0.8));
-    const pcy = Math.min(img.h - OT - 3, Math.max(OT + 2, objPos.y + pvy * 0.8));
-    let bx = 0, by = 0, best = -2;
-    const R = objState === "lost" ? OSEARCH * 2 : OSEARCH; // widen when lost
-    for (let dy = -R; dy <= R; dy += 2) for (let dx = -R; dx <= R; dx += 2) {
-      const cx = pcx + dx, cy = pcy + dy;
-      if (cx < OT + 2 || cy < OT + 2 || cx > img.w - OT - 3 || cy > img.h - OT - 3) continue;
-      const s = nccAt(img, cx, cy, objTpl, objTplMean, objTplNorm);
-      if (s > best) { best = s; bx = cx; by = cy; }
-    }
-    // refine at step 1 around the coarse winner
-    for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
-      const cx = bx + dx, cy = by + dy;
-      if (cx < OT + 2 || cy < OT + 2 || cx > img.w - OT - 3 || cy > img.h - OT - 3) continue;
-      const s = nccAt(img, cx, cy, objTpl, objTplMean, objTplNorm);
-      if (s > best) { best = s; bx = cx; by = cy; }
-    }
-    if (best > 0.55) {
-      // anti-drift: the adapted template must still resemble the original
-      const orig = nccAt(img, bx, by, objTpl0, objTpl0Mean, objTpl0Norm);
-      if (orig > 0.25) {
-        objPrevPos = objPos; objPos = { x: bx, y: by };
-        objMiss = 0; objState = "locked";
-        if (best > 0.82) { // slow adaptation to pose/lighting changes
-          samplePatch(img, bx, by, objBuf);
-          for (let k = 0; k < objTpl.length; k++) objTpl[k] = objTpl[k] * 0.85 + objBuf[k] * 0.15;
-          const st = patchStats(objTpl);
-          objTplMean = st.mean; objTplNorm = st.norm;
+    pendingPicks = [];
+    for (const tr of trackers) {
+      // motion-predicted search center
+      const pvx = tr.pos.x - tr.prev.x, pvy = tr.pos.y - tr.prev.y;
+      const pcx = Math.min(img.w - OT - 3, Math.max(OT + 2, tr.pos.x + pvx * 0.8));
+      const pcy = Math.min(img.h - OT - 3, Math.max(OT + 2, tr.pos.y + pvy * 0.8));
+      let bx = 0, by = 0, best = -2;
+      const R = tr.state === "lost" ? OSEARCH * 2 : OSEARCH; // widen when lost
+      for (let dy = -R; dy <= R; dy += 2) for (let dx = -R; dx <= R; dx += 2) {
+        const cx = pcx + dx, cy = pcy + dy;
+        if (cx < OT + 2 || cy < OT + 2 || cx > img.w - OT - 3 || cy > img.h - OT - 3) continue;
+        const s = nccAt(img, cx, cy, tr.tpl, tr.tm, tr.tn);
+        if (s > best) { best = s; bx = cx; by = cy; }
+      }
+      // refine at step 1 around the coarse winner
+      for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+        const cx = bx + dx, cy = by + dy;
+        if (cx < OT + 2 || cy < OT + 2 || cx > img.w - OT - 3 || cy > img.h - OT - 3) continue;
+        const s = nccAt(img, cx, cy, tr.tpl, tr.tm, tr.tn);
+        if (s > best) { best = s; bx = cx; by = cy; }
+      }
+      let ok = false;
+      if (best > 0.55) {
+        // anti-drift: the adapted template must still resemble the original
+        const orig = nccAt(img, bx, by, tr.tpl0, tr.t0m, tr.t0n);
+        if (orig > 0.25) {
+          tr.prev = tr.pos; tr.pos = { x: bx, y: by };
+          tr.miss = 0;
+          if (tr.state !== "locked") { tr.state = "locked"; updateObjUI(); }
+          if (best > 0.82) { // slow adaptation to pose/lighting changes
+            samplePatch(img, bx, by, objBuf);
+            for (let k = 0; k < tr.tpl.length; k++) tr.tpl[k] = tr.tpl[k] * 0.85 + objBuf[k] * 0.15;
+            const st = patchStats(tr.tpl);
+            tr.tm = st.mean; tr.tn = st.norm;
+          }
+          ok = true;
         }
-        updateObjUI();
-        return;
+      }
+      if (!ok) {
+        tr.miss++;
+        if (tr.miss > 15 && tr.state !== "lost") { tr.state = "lost"; updateObjUI(); }
       }
     }
-    objMiss++;
-    if (objMiss > 15 && objState !== "lost") { objState = "lost"; updateObjUI(); }
   }
   // controller's screen position -> arena coordinates (through the floor mapping)
-  function objArenaTarget() {
+  function objArenaTarget(idx) {
     let s = null;
-    if (humanMode) {
+    if (idx === 0 && humanMode) {
       if (humanState === "locked" && humanPos) s = humanPos;
-    } else if (objState === "locked" && objPos) {
-      s = m3pt(procToScreenMat(), objPos.x, objPos.y);
+    } else {
+      const tr = trackerFor(idx);
+      if (tr && tr.state === "locked") s = m3pt(procToScreenMat(), tr.pos.x, tr.pos.y);
     }
     if (!s || !Hm) return null;
     const Hi = m3inv([Hm[0], Hm[1], Hm[2], Hm[3], Hm[4], Hm[5], Hm[6], Hm[7], 1]);
@@ -868,7 +928,7 @@
   }
   function updateObjUI() {
     const btn = document.getElementById("objBtn");
-    if (btn) btn.textContent = objState === "off" ? "🎯" : "✕";
+    if (btn) btn.textContent = (!trackerFor(0) && !hostPicking) ? "🎯" : "✕";
     const sb = document.getElementById("snapBtn");
     if (sb) { sb.textContent = objSnap ? "🧲" : "🏃"; sb.classList.toggle("on", objSnap); }
     if (!objPill) return;
@@ -883,18 +943,27 @@
       objPill.classList.toggle("weak", humanState !== "locked");
       return;
     }
-    if (objState === "off") { objPill.classList.add("hidden"); return; }
-    objPill.classList.remove("hidden");
-    objPill.textContent =
-      objState === "picking" ? "tap the object you want to control with" :
-      objState === "locked" ? (objSnap ? "🧲 snapped — the object IS your position" : "🎯 locked — your athlete chases it") :
-      "🎯 object lost — show it to the camera or re-tap";
-    objPill.classList.toggle("weak", objState !== "locked");
+    const lost = trackers.filter(t => t.state === "lost").length;
+    if (hostPicking) {
+      objPill.classList.remove("hidden");
+      objPill.textContent = "tap the object you want to control with";
+      objPill.classList.add("weak");
+    } else if (trackers.length) {
+      objPill.classList.remove("hidden");
+      objPill.textContent = lost
+        ? `⚠ ${lost} controller${lost === 1 ? "" : "s"} lost — show to camera`
+        : (trackers.length === 1
+            ? (objSnap ? "🧲 snapped — the object IS your position" : "🎯 locked — your athlete chases it")
+            : `🎯 ${trackers.length} controllers locked`);
+      objPill.classList.toggle("weak", lost > 0);
+    } else {
+      objPill.classList.add("hidden");
+    }
   }
   document.getElementById("objBtn").addEventListener("click", () => {
     if (!arMode) return;
-    if (objState === "off") { objState = "picking"; }
-    else resetObject();
+    if (!trackerFor(0) && !hostPicking) { hostPicking = true; }
+    else { hostPicking = false; removeTracker(0); }
     updateObjUI();
   });
   document.getElementById("snapBtn").addEventListener("click", () => {
@@ -995,6 +1064,262 @@
         objPill.textContent = "pose model needs network access — open the github pages link";
       }
     }
+  });
+
+  // =====================================================================
+  //  LAN MULTIPLAYER — WebRTC peer-to-peer (PeerJS for the handshake,
+  //  then direct device-to-device on the local network). The host runs
+  //  the authoritative game and streams their camera; joiners spectate
+  //  the host's AR view, tap their own doll on it to claim an athlete,
+  //  and get zone updates that drive pocket-mode vibration.
+  // =====================================================================
+  const net = {
+    role: null, peer: null, conns: [], hostConn: null, code: null,
+    mySlot: -1, picked: false, zone: 0, lastVib: 0, lastPc: 0, bcast: null,
+  };
+  const netPill = document.getElementById("netPill");
+  const hexRgb = h => `${parseInt(h.slice(1,3),16)},${parseInt(h.slice(3,5),16)},${parseInt(h.slice(5,7),16)}`;
+
+  function netStatus(text, weak) {
+    if (!text) { netPill.classList.add("hidden"); return; }
+    netPill.classList.remove("hidden");
+    netPill.textContent = text;
+    netPill.classList.toggle("weak", !!weak);
+  }
+  function loadPeer() {
+    return window.Peer ? Promise.resolve()
+      : loadScript("https://cdn.jsdelivr.net/npm/peerjs@1/dist/peerjs.min.js");
+  }
+
+  // ---- HOST ----
+  async function hostGame() {
+    if (net.role) return;
+    netStatus("starting session…", true);
+    try { await loadPeer(); } catch (e) {
+      netStatus("multiplayer needs network access — open the github pages link", true);
+      return;
+    }
+    const ABC = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
+    net.code = Array.from({ length: 4 }, () => ABC[Math.floor(Math.random() * ABC.length)]).join("");
+    net.peer = new Peer("arena-grid-" + net.code);
+    net.peer.on("open", () => {
+      net.role = "host";
+      document.getElementById("hostBtn").classList.add("on");
+      hostStatus();
+      net.bcast = setInterval(broadcastState, 80);
+    });
+    net.peer.on("error", e => {
+      if (e.type === "unavailable-id") { net.peer.destroy(); net.peer = null; net.code = null; hostGame(); }
+      else netStatus("📡 " + e.type, true);
+    });
+    net.peer.on("connection", conn => {
+      conn.on("open", () => {
+        const used = net.conns.map(c => c.slot);
+        const slot = [1, 2, 3].find(s => !used.includes(s));
+        if (slot == null) { conn.send({ t: "full" }); return; }
+        net.conns.push({ conn, slot });
+        athletes[slot].name = "P" + (slot + 1);
+        buildRoster();
+        conn.send({ t: "welcome", slot });
+        if (camStream) net.peer.call(conn.peer, camStream);
+        hostStatus();
+        conn.on("data", m => hostOnData(conn, slot, m));
+        conn.on("close", () => {
+          net.conns = net.conns.filter(c => c.conn !== conn);
+          removeTracker(slot);
+          hostStatus();
+        });
+      });
+    });
+  }
+  function hostStatus() {
+    const url = location.origin + location.pathname + "?join=" + net.code;
+    netStatus(`📡 ${net.code} · ${net.conns.length} joined · ${url}`);
+  }
+  function hostOnData(conn, slot, m) {
+    if (m.t === "pick") {
+      const vw = cam.videoWidth;
+      if (!vw) return;
+      const k = PW / vw; // video px -> proc px
+      pendingPicks.push({ x: m.vx * k, y: m.vy * k, athleteIdx: slot });
+      conn.send({ t: "picked" });
+    }
+  }
+  function broadcastState() {
+    if (net.role !== "host" || !net.conns.length) return;
+    const vw = cam.videoWidth, vh = cam.videoHeight;
+    if (!vw || !corners) return;
+    const s = Math.max(innerWidth / vw, innerHeight / vh);
+    const dx0 = (innerWidth - vw * s) / 2, dy0 = (innerHeight - vh * s) / 2;
+    let tstr = "";
+    for (const tl of tiles)
+      tstr += tl.phase === "burn" ? "5"
+            : tl.phase === "warn" ? String(1 + Math.min(3, Math.round((tl.soon || 0.5) * 3)))
+            : "0";
+    const msg = {
+      t: "s",
+      wave: waveEl.textContent,
+      pc: patCount, pn: curPat ? curPat.name : "",
+      corn: corners.map(p => [(p.x - dx0) / s, (p.y - dy0) / s]),
+      tiles: tstr,
+      names: athletes.map(a => a.name),
+      ath: athletes.map(a => [
+        +((a.x - ox) / (COLS * tile)).toFixed(4), +((a.y - oy) / (ROWS * tile)).toFixed(4),
+        Math.max(0, Math.ceil(a.pts)), a.alive ? 1 : 0, a.hurt > 0 ? 1 : 0,
+        +a.jump.toFixed(2), +a.face.toFixed(2),
+      ]),
+      orbs: orbs.map(o => [
+        +((o.x - ox) / (COLS * tile)).toFixed(3), +((o.y - oy) / (ROWS * tile)).toFixed(3), +o.drop.toFixed(2),
+      ]),
+      zones: athletes.map(a => {
+        const h = tileAt(a.x, a.y);
+        return !a.alive || !h ? 0 : h.phase === "burn" ? 2 : h.phase === "warn" ? 1 : 0;
+      }),
+    };
+    for (const c of net.conns) { try { c.conn.send(msg); } catch (e) {} }
+  }
+  document.getElementById("hostBtn").addEventListener("click", () => {
+    if (!arMode || net.role) return;
+    hostGame();
+  });
+
+  // ---- JOINER ----
+  async function joinGame(code) {
+    if (net.role) return;
+    overlay.classList.add("hidden");
+    document.body.classList.add("ar");
+    document.body.classList.add("net-joiner");
+    arMode = true; // spectator rendering path (remote feed + projected state)
+    netStatus("connecting to " + code.toUpperCase() + "…", true);
+    try { await loadPeer(); } catch (e) {
+      netStatus("multiplayer needs network access — open the github pages link", true);
+      return;
+    }
+    net.role = "joiner";
+    net.peer = new Peer();
+    net.peer.on("open", () => {
+      const conn = net.peer.connect("arena-grid-" + code.toUpperCase());
+      net.hostConn = conn;
+      conn.on("open", () => netStatus("connected — waiting for the host's video…", true));
+      conn.on("data", joinerOnData);
+      conn.on("close", () => netStatus("host disconnected — reload to rejoin", true));
+    });
+    net.peer.on("call", call => {
+      call.answer();
+      call.on("stream", stream => {
+        cam.srcObject = stream;
+        cam.play && cam.play().catch(() => {});
+        if (!net.picked) netStatus("tap YOUR doll (or your shoes) on the host's view");
+      });
+    });
+    net.peer.on("error", e => netStatus("📡 " + e.type + " — check the code", true));
+  }
+  function joinerOnData(m) {
+    if (m.t === "welcome") {
+      net.mySlot = m.slot;
+      netStatus(`you are P${m.slot + 1} — tap your doll on the video`);
+    } else if (m.t === "picked") {
+      net.picked = true;
+      netStatus("🎯 locked in — pocket mode available (👖)");
+      document.getElementById("pocketBtn").style.display = "block";
+    } else if (m.t === "full") {
+      netStatus("session full — spectating", true);
+    } else if (m.t === "s") {
+      applyState(m);
+    }
+  }
+  function applyState(m) {
+    if (!tiles || !athletes) return;
+    const vw = cam.videoWidth, vh = cam.videoHeight;
+    if (vw && m.corn) {
+      const s = Math.max(innerWidth / vw, innerHeight / vh);
+      const dx0 = (innerWidth - vw * s) / 2, dy0 = (innerHeight - vh * s) / 2;
+      corners = m.corn.map(p => ({ x: p[0] * s + dx0, y: p[1] * s + dy0 }));
+      computeH();
+    }
+    if (m.pc !== net.lastPc) {
+      net.lastPc = m.pc;
+      if (m.pn) {
+        patNoEl.textContent = "pattern " + String(m.pc).padStart(2, "0");
+        patNameEl.textContent = m.pn;
+        announceEl.classList.remove("show");
+        void announceEl.offsetWidth;
+        announceEl.classList.add("show");
+      }
+    }
+    for (let i = 0; i < NT && i < m.tiles.length; i++) {
+      const ch = m.tiles.charCodeAt(i) - 48;
+      const phase = ch === 5 ? "burn" : ch === 0 ? "idle" : "warn";
+      const tl = tiles[i];
+      if (tl.phase !== phase) { tl.phase = phase; tl.t = 0; }
+      tl.soon = phase === "warn" ? ch / 3 : phase === "burn" ? 1 : 0;
+    }
+    m.ath.forEach((v, i) => {
+      const a = athletes[i];
+      if (!a) return;
+      a.netX = ox + v[0] * COLS * tile;
+      a.netY = oy + v[1] * ROWS * tile;
+      a.pts = v[2];
+      const wasAlive = a.alive;
+      a.alive = !!v[3];
+      if (wasAlive && !a.alive) a.collapse = 0;
+      if (v[4]) a.hurt = 0.25;
+      a.jump = v[5]; a.face = v[6];
+      if (m.names && m.names[i]) a.name = m.names[i];
+    });
+    orbs = m.orbs.map(o => ({
+      x: ox + o[0] * COLS * tile, y: oy + o[1] * ROWS * tile, drop: o[2], age: 1,
+    }));
+    waveEl.textContent = m.wave || "";
+    updateRoster();
+    if (net.mySlot >= 0 && m.zones) handleZone(m.zones[net.mySlot]);
+  }
+  // short buzz in a warning zone, long buzz in the fire (Android; iOS
+  // Safari has no web vibration — the pocket screen color covers it)
+  function handleZone(z) {
+    net.zone = z;
+    const now = performance.now();
+    if (z === 2 && now - net.lastVib > 650) { net.lastVib = now; navigator.vibrate && navigator.vibrate(450); }
+    else if (z === 1 && now - net.lastVib > 550) { net.lastVib = now; navigator.vibrate && navigator.vibrate(90); }
+    updatePocket();
+  }
+  // spectator-side animation between 12Hz state frames
+  function spectatorTick(dt) {
+    for (const tl of tiles) tl.t += dt;
+    for (const a of athletes) {
+      if (a.netX !== undefined) {
+        a.x += (a.netX - a.x) * Math.min(1, dt * 12);
+        a.y += (a.netY - a.y) * Math.min(1, dt * 12);
+      }
+      a.hurt = Math.max(0, a.hurt - dt);
+      if (!a.alive) a.collapse = Math.min(1, a.collapse + dt * 2);
+    }
+    for (const o of orbs) o.age += dt;
+  }
+
+  // ---- Pocket mode: phone in pocket, screen awake, body alarm ----
+  let wakeLock = null;
+  const pocketEl = document.getElementById("pocket");
+  function updatePocket() {
+    if (pocketEl.classList.contains("hidden")) return;
+    const z = net.zone;
+    pocketEl.style.background = z === 2 ? "#8a140d" : z === 1 ? "#8a6a10" : "#0a120c";
+    document.getElementById("pocketTxt").textContent =
+      z === 2 ? "BURNING — MOVE!" : z === 1 ? "WARNING — MOVE" : "SAFE · pocket mode · tap to exit";
+  }
+  document.getElementById("pocketBtn").addEventListener("click", async () => {
+    pocketEl.classList.remove("hidden");
+    try { wakeLock = await navigator.wakeLock.request("screen"); } catch (e) {}
+    updatePocket();
+  });
+  pocketEl.addEventListener("click", () => {
+    pocketEl.classList.add("hidden");
+    if (wakeLock) { wakeLock.release().catch(() => {}); wakeLock = null; }
+  });
+
+  document.getElementById("joinBtn").addEventListener("click", () => {
+    const code = prompt("Session code (4 letters, from the host's screen):");
+    if (code && code.trim()) joinGame(code.trim());
   });
 
   // =====================================================================
@@ -1293,7 +1618,7 @@
   function reset() {
     tiles = Array.from({ length: NT }, () => ({ phase: "idle", t: 0, soon: 0, rel: false }));
     athletes = NAMES.map((name, i) => ({
-      name, color: COLORS[i], skin: SKINS[i],
+      name, idx: i, color: COLORS[i], skin: SKINS[i],
       x: ox + tile * (2 + (i % 2) * (COLS - 4) + 0.5),
       y: oy + tile * (2 + Math.floor(i / 2) * (ROWS - 4) + 0.5),
       vx: 0, vy: 0, face: 0, pts: START_POINTS, alive: true,
@@ -1309,6 +1634,7 @@
     }
     patCursor = -1; patCount = 0; curPat = null;
     calm = true; calmT = 1.2; patT = 0; speed = 1;
+    if (net.role === "host") for (const c of net.conns) athletes[c.slot].name = "P" + (c.slot + 1);
     buildRoster();
   }
 
@@ -1330,10 +1656,12 @@
       chips[i].classList.toggle("dead", !a.alive);
       chips[i].classList.toggle("hurt", a.alive && a.hurt > 0);
     });
-    const spect = athletes[0].alive ? "" : "eliminated — spectating · ";
-    waveEl.textContent = spect + (curPat
-      ? `pattern #${patCount} · ${curPat.name.toLowerCase()} · speed ${speed.toFixed(1)}×`
-      : "the floor is thinking…");
+    if (net.role !== "joiner") {
+      const spect = athletes[0].alive ? "" : "eliminated — spectating · ";
+      waveEl.textContent = spect + (curPat
+        ? `pattern #${patCount} · ${curPat.name.toLowerCase()} · speed ${speed.toFixed(1)}×`
+        : "the floor is thinking…");
+    }
   }
   function announce(pat, n) {
     patNoEl.textContent = `pattern ${String(n).padStart(2, "0")} / ${PATTERNS.length}`
@@ -1468,22 +1796,27 @@
   function steer(a, dt) {
     const SPEED = tile * 4.2;
     let dx = 0, dy = 0, msc = 1;
+    // GROUND TRUTH: the tracked controller's position IS the athlete's.
+    // Light smoothing kills tracker jitter; velocity is derived from the
+    // motion so facing and run animation still work.
+    function snapTo(ot) {
+      const nx = a.x + (ot.x - a.x) * Math.min(1, dt * 14);
+      const ny = a.y + (ot.y - a.y) * Math.min(1, dt * 14);
+      a.vx = (nx - a.x) / Math.max(dt, 1e-4);
+      a.vy = (ny - a.y) / Math.max(dt, 1e-4);
+      if (Math.hypot(a.vx, a.vy) > tile * 0.5) a.face = Math.atan2(a.vy, a.vx);
+      a.x = nx; a.y = ny;
+      a.lunge = 0;
+      a.jump = Math.max(0, a.jump - dt);
+    }
+    // a LAN player's doll is always ground truth, whichever athlete slot it drives
+    if (a.idx > 0 && arMode && trackerState(a.idx) === "locked") {
+      const rt = objArenaTarget(a.idx);
+      if (rt) { snapTo(rt); return; }
+    }
     if (!a.ai) {
-      const ot = arMode ? objArenaTarget() : null;
-      if (ot && objSnap) {
-        // GROUND TRUTH mode: the tracked object's position IS the athlete's.
-        // Light smoothing kills tracker jitter; velocity is derived from the
-        // motion so facing and run animation still work.
-        const nx = a.x + (ot.x - a.x) * Math.min(1, dt * 14);
-        const ny = a.y + (ot.y - a.y) * Math.min(1, dt * 14);
-        a.vx = (nx - a.x) / Math.max(dt, 1e-4);
-        a.vy = (ny - a.y) / Math.max(dt, 1e-4);
-        if (Math.hypot(a.vx, a.vy) > tile * 0.5) a.face = Math.atan2(a.vy, a.vx);
-        a.x = nx; a.y = ny;
-        a.lunge = 0;
-        a.jump = Math.max(0, a.jump - dt);
-        return;
-      }
+      const ot = arMode ? objArenaTarget(0) : null;
+      if (ot && objSnap) { snapTo(ot); return; }
       if (ot) {
         // chase the tracked object: speed proportional to distance, so the
         // athlete settles on the doll's spot instead of orbiting it
@@ -1567,8 +1900,10 @@
     const RAD = tile * 0.27;
     // a ground-truth-controlled player is immovable: virtual athletes can't
     // shove a real body — they take the full bounce themselves
-    const anchored = a => !a.ai && objSnap && arMode &&
-      (humanMode ? humanState === "locked" : objState === "locked");
+    const anchored = a => arMode && (
+      a.idx === 0
+        ? objSnap && (humanMode ? humanState === "locked" : trackerState(0) === "locked")
+        : trackerState(a.idx) === "locked");
     const live = athletes.filter(a => a.alive && a.jump <= 0); // airborne athletes sail over bodies
     for (let i = 0; i < live.length; i++) for (let j = i + 1; j < live.length; j++) {
       const a = live[i], b = live[j];
@@ -1743,21 +2078,25 @@
       ctx.fillStyle = v; ctx.fillRect(0, 0, innerWidth, innerHeight);
     }
 
-    // tracked-controller reticle (doll or person)
-    let retPos = null, retLocked = false;
+    // tracked-controller reticles (dolls and/or person)
+    const reticles = [];
     if (arMode && humanMode && humanPos && humanState !== "off" && humanState !== "loading") {
-      retPos = humanPos; retLocked = humanState === "locked";
-      if (humanAnkles && retLocked) {
+      reticles.push({ p: humanPos, locked: humanState === "locked", color: null });
+      if (humanAnkles && humanState === "locked") {
         ctx.fillStyle = "rgba(255,201,61,0.9)";
         for (const ap of humanAnkles) { ctx.beginPath(); ctx.arc(ap.x, ap.y, 6, 0, 7); ctx.fill(); }
       }
-    } else if (arMode && !humanMode && objPos && objState !== "off") {
-      retPos = m3pt(procToScreenMat(), objPos.x, objPos.y);
-      retLocked = objState === "locked";
     }
-    if (retPos) {
-      const sp = retPos;
-      const col = retLocked ? "255,201,61" : "255,49,41";
+    if (arMode) for (const tr of trackers) {
+      reticles.push({
+        p: m3pt(procToScreenMat(), tr.pos.x, tr.pos.y),
+        locked: tr.state === "locked",
+        color: athletes[tr.athleteIdx]?.color || null,
+      });
+    }
+    for (const r of reticles) {
+      const sp = r.p;
+      const col = !r.locked ? "255,49,41" : (r.color ? hexRgb(r.color) : "255,201,61");
       const pul = 0.7 + 0.3 * Math.sin(performance.now() / 150);
       ctx.strokeStyle = `rgba(${col},${pul})`;
       ctx.lineWidth = 2;
@@ -1894,8 +2233,9 @@
   function frame(now) {
     const dt = Math.min(0.05, (now - last) / 1000);
     last = now;
-    if (arMode) trackFrame();
-    if (running && !paused) update(dt);
+    if (arMode && net.role !== "joiner") trackFrame();
+    if (net.role === "joiner") spectatorTick(dt);
+    else if (running && !paused) update(dt);
     draw();
     requestAnimationFrame(frame);
   }
@@ -1913,5 +2253,9 @@
 
   reset();
   requestAnimationFrame(frame);
+
+  // arriving via a shared join link goes straight into the session
+  const joinCode = new URLSearchParams(location.search).get("join");
+  if (joinCode) joinGame(joinCode);
 })();
 </script>
