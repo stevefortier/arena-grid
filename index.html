@@ -393,16 +393,20 @@
   });
   canvas.addEventListener("pointermove", e => {
     if (dragIdx < 0 || !arCalibrating) return;
-    corners[dragIdx] = {
+    const p = {
       x: Math.min(innerWidth - 4, Math.max(4, e.clientX)),
       y: Math.min(innerHeight - 4, Math.max(4, e.clientY)),
     };
+    corners[dragIdx] = p;
+    // pin the dragged corner into keyframe space, so it stays anchored to
+    // the floor exactly where it was placed — even as the camera moves
+    if (keyCorners && Ts) {
+      const Ti = m3inv(Ts);
+      if (Ti) keyCorners[dragIdx] = m3pt(Ti, p.x, p.y);
+    }
     computeH();
   });
-  addEventListener("pointerup", () => {
-    if (dragIdx >= 0 && arMode) resetTracking(); // fresh features after a manual adjust
-    dragIdx = -1;
-  });
+  addEventListener("pointerup", () => dragIdx = -1);
 
   // =====================================================================
   //  VISUAL ANCHOR TRACKING — keeps the arena glued to the real floor.
@@ -413,9 +417,15 @@
   //       pruning) transforms the 4 anchor corners, so the projection
   //       moves exactly as the camera does.
   // =====================================================================
+  // KEYFRAME-ANCHORED: a reference snapshot (pyramid + features + corner
+  // positions) is stored once; every frame matches keyframe -> now directly,
+  // so errors never compound across frames. The previous frame's positions
+  // only seed the matcher's initial guess. A new keyframe is promoted only
+  // when the view has changed so much the old one no longer matches.
   const PW = 192;
   let PH = 0, procCanvas = null, procCtx = null;
-  let prevPyr = null, curPyr = null, feats = [], procFrame = 0, trackState = "off";
+  let keyPyr = null, curPyr = null, keyFeats = [], keyCorners = null;
+  let Ts = null, failCount = 0, procFrame = 0, trackState = "off";
   const lkIv = new Float32Array(81), lkIx = new Float32Array(81), lkIy = new Float32Array(81);
   const anchorPill = document.getElementById("anchor");
 
@@ -471,9 +481,9 @@
     return d[i]*(1-fx)*(1-fy) + d[i+1]*fx*(1-fy) + d[i+img.w]*(1-fx)*fy + d[i+img.w+1]*fx*fy;
   }
 
-  function lkTrack(P, C, x, y) {
+  function lkTrack(P, C, x, y, g0x, g0y) {
     const HW = 4; // 9x9 window
-    let gx = 0, gy = 0;
+    let gx = (g0x || 0) / 4, gy = (g0y || 0) / 4; // seed from last known position
     for (let L = 2; L >= 0; L--) {
       const pl = P[L], cl = C[L];
       const px = x / (1 << L), py = y / (1 << L);
@@ -506,7 +516,8 @@
       if (L > 0) { gx *= 2; gy *= 2; }
     }
     const nx = x + gx, ny = y + gy;
-    if (gx*gx + gy*gy > 1600) return null; // implausible jump
+    const jx = gx - (g0x || 0), jy = gy - (g0y || 0);
+    if (jx*jx + jy*jy > 1600) return null; // implausible jump vs last known
     if (nx < 5 || ny < 5 || nx > PW-6 || ny > PH-6) return null;
     let res = 0;
     for (let j = -2; j <= 2; j++) for (let i = -2; i <= 2; i++)
@@ -593,8 +604,16 @@
     return out;
   }
 
+  function makeKeyframe(pyr) {
+    if (!keyPyr) keyPyr = allocPyr();
+    for (let L = 0; L < 3; L++) keyPyr[L].data.set(pyr[L].data);
+    keyFeats = detectFeatures(keyPyr).map(f => ({ kx: f.x, ky: f.y, lx: f.x, ly: f.y }));
+    keyCorners = corners.map(p => ({ x: p.x, y: p.y }));
+    Ts = [1, 0, 0, 0, 1, 0, 0, 0, 1];
+    failCount = 0;
+  }
   function trackFrame() {
-    if (!cam.videoWidth || dragIdx >= 0 || !corners) return;
+    if (!cam.videoWidth || !corners) return;
     procFrame++;
     if (procFrame % 2) return; // ~30 Hz is plenty
     if (!procCanvas) {
@@ -602,38 +621,44 @@
       procCanvas = document.createElement("canvas");
       procCanvas.width = PW; procCanvas.height = PH;
       procCtx = procCanvas.getContext("2d", { willReadFrequently: true });
-      prevPyr = allocPyr(); curPyr = allocPyr();
-      grabInto(prevPyr);
-      feats = detectFeatures(prevPyr);
+      curPyr = allocPyr();
+      grabInto(curPyr);
+      makeKeyframe(curPyr);
       return;
     }
     grabInto(curPyr);
-    if (feats.length) {
-      const pairs = [], nf = [];
-      for (const f of feats) {
-        const r = lkTrack(prevPyr, curPyr, f.x, f.y);
-        if (r) { pairs.push([f.x, f.y, r.x, r.y]); nf.push(r); }
-      }
-      const T = pairs.length >= 10 ? estimateH(pairs) : null;
-      if (T) {
-        const M = procToScreenMat(), Ts = m3mul(M, m3mul(T, m3inv(M)));
-        corners = corners.map(p => m3pt(Ts, p.x, p.y));
-        computeH();
-        trackState = "locked";
-      } else {
-        trackState = "lost"; // freeze the quad rather than let it wander
-      }
-      feats = nf;
-    } else trackState = "lost";
-    const t = prevPyr; prevPyr = curPyr; curPyr = t;
-    if (feats.length < 18 || procFrame % 60 === 0) feats = detectFeatures(prevPyr);
+    if (!keyFeats.length) { makeKeyframe(curPyr); return; }
+    // match the ORIGINAL keyframe features against the current frame;
+    // each feature's last-seen position only seeds the search
+    const pairs = [];
+    let live = 0;
+    for (const f of keyFeats) {
+      const r = lkTrack(keyPyr, curPyr, f.kx, f.ky, f.lx - f.kx, f.ly - f.ky);
+      if (r) { f.lx = r.x; f.ly = r.y; pairs.push([f.kx, f.ky, r.x, r.y]); live++; }
+    }
+    const T = pairs.length >= 10 ? estimateH(pairs) : null;
+    if (T) {
+      const Mx = procToScreenMat();
+      Ts = m3mul(Mx, m3mul(T, m3inv(Mx)));
+      const nc = keyCorners.map(p => m3pt(Ts, p.x, p.y));
+      if (dragIdx >= 0) nc[dragIdx] = corners[dragIdx]; // hand wins on the dragged one
+      corners = nc;
+      computeH();
+      trackState = "locked"; failCount = 0;
+      // the view has moved on from the keyframe: promote this frame before we lose lock
+      if (live < 14) makeKeyframe(curPyr);
+    } else {
+      trackState = "lost"; failCount++;       // freeze the quad rather than wander
+      if (failCount > 20) makeKeyframe(curPyr); // re-anchor at the frozen pose
+    }
     if (anchorPill) {
-      anchorPill.textContent = trackState === "locked" ? `⚓ anchored · ${feats.length} pts` : "⚠ tracking weak — hold steadier";
+      anchorPill.textContent = trackState === "locked" ? `⚓ anchored · ${live} pts` : "⚠ tracking weak — hold steadier";
       anchorPill.classList.toggle("weak", trackState !== "locked");
     }
   }
   function resetTracking() {
-    procCanvas = null; prevPyr = null; curPyr = null; feats = []; trackState = "off"; procFrame = 0;
+    procCanvas = null; keyPyr = null; curPyr = null; keyFeats = [];
+    keyCorners = null; Ts = null; trackState = "off"; procFrame = 0; failCount = 0;
   }
 
   // =====================================================================
