@@ -1,0 +1,950 @@
+<title>The Arena Grid</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Bebas+Neue&family=IBM+Plex+Mono:wght@400;600&display=swap">
+<style>
+  :root {
+    --ground: #0a0c10;
+    --bone: #e9e5da;
+    --amber: #ffc93d;
+    --red: #ff3129;
+    --gold: #ffd977;
+    --dim: #8a8577;
+  }
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body { height: 100%; }
+  body {
+    background: var(--ground);
+    color: var(--bone);
+    font-family: "IBM Plex Mono", ui-monospace, monospace;
+    overflow: hidden;
+  }
+  #stage { position: fixed; inset: 0; display: block; }
+  /* ---- HUD ---- */
+  #hud {
+    position: fixed; top: 0; left: 0; right: 0;
+    display: flex; justify-content: space-between; align-items: flex-start;
+    padding: 14px 20px; pointer-events: none;
+  }
+  .hud-title {
+    font-family: "Bebas Neue", "Arial Narrow", sans-serif;
+    font-size: 28px; letter-spacing: 3px; color: var(--bone);
+    text-shadow: 0 2px 12px rgba(0,0,0,.8);
+    line-height: 1;
+  }
+  .hud-sub { font-size: 10px; letter-spacing: 2px; color: var(--dim); text-transform: uppercase; }
+  #roster { display: flex; flex-direction: column; gap: 4px; align-items: flex-end; }
+  .chip {
+    display: flex; align-items: center; gap: 8px;
+    font-size: 12px; font-variant-numeric: tabular-nums;
+    background: rgba(10,12,16,.72); border: 1px solid rgba(233,229,218,.12);
+    padding: 3px 10px; border-radius: 3px;
+    transition: opacity .4s;
+  }
+  .chip.dead { opacity: .32; text-decoration: line-through; }
+  .chip .dot { width: 9px; height: 9px; border-radius: 50%; }
+  .chip .pts { min-width: 3ch; text-align: right; }
+  .chip.me { border-color: rgba(255,201,61,.55); }
+  .chip.hurt { animation: chipHurt .3s infinite; }
+  @keyframes chipHurt {
+    0%, 100% { background: rgba(10,12,16,.72); border-color: rgba(233,229,218,.12); }
+    50% { background: rgba(130,20,14,.85); border-color: var(--red); }
+  }
+  /* ---- Pause ---- */
+  #pause {
+    position: fixed; inset: 0; display: flex; align-items: center; justify-content: center;
+    background: rgba(6,7,10,.6); backdrop-filter: blur(2px);
+  }
+  #pause.hidden { display: none; }
+  .pause-card { text-align: center; }
+  .pause-title {
+    font-family: "Bebas Neue", "Arial Narrow", sans-serif;
+    font-size: clamp(48px, 9vw, 90px); letter-spacing: 10px; color: var(--bone);
+    text-shadow: 0 0 36px rgba(255,201,61,.3), 0 3px 0 rgba(0,0,0,.7);
+  }
+  .pause-hint { font-size: 12px; letter-spacing: 3px; color: var(--dim); text-transform: uppercase; }
+  /* ---- Pattern announcement ---- */
+  #announce {
+    position: fixed; top: 16%; left: 0; right: 0;
+    text-align: center; pointer-events: none; opacity: 0;
+  }
+  #announce .pat-name {
+    font-family: "Bebas Neue", "Arial Narrow", sans-serif;
+    font-size: clamp(34px, 6vw, 64px); letter-spacing: 8px; line-height: 1;
+    color: var(--bone); text-shadow: 0 0 30px rgba(255,201,61,.4), 0 3px 0 rgba(0,0,0,.7);
+  }
+  #announce .pat-no { font-size: 11px; letter-spacing: 4px; color: var(--amber); text-transform: uppercase; }
+  #announce.show { animation: announce 2.6s ease-out forwards; }
+  @keyframes announce {
+    0% { opacity: 0; transform: translateY(14px) scale(.96); }
+    12% { opacity: 1; transform: translateY(0) scale(1); }
+    75% { opacity: 1; }
+    100% { opacity: 0; transform: translateY(-8px); }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    #announce.show { animation: announceStill 2.6s forwards; }
+    @keyframes announceStill { 0% {opacity:0} 10% {opacity:1} 80% {opacity:1} 100% {opacity:0} }
+  }
+  /* ---- Overlay screens ---- */
+  #overlay {
+    position: fixed; inset: 0; display: flex; flex-direction: column;
+    align-items: center; justify-content: center; gap: 18px;
+    background: rgba(6,7,10,.78); backdrop-filter: blur(3px);
+    text-align: center; padding: 24px;
+  }
+  #overlay.hidden { display: none; }
+  #overlay h1 {
+    font-family: "Bebas Neue", "Arial Narrow", sans-serif;
+    font-size: clamp(56px, 12vw, 120px); letter-spacing: 6px; line-height: .95;
+    color: var(--bone);
+    text-shadow: 0 0 40px rgba(255,49,41,.35), 0 4px 0 rgba(0,0,0,.6);
+    text-wrap: balance;
+  }
+  #overlay .tagline { color: var(--amber); font-size: 13px; letter-spacing: 3px; text-transform: uppercase; }
+  #overlay .rules {
+    max-width: 46ch; font-size: 13px; line-height: 1.8; color: var(--dim);
+  }
+  #overlay .rules b { color: var(--bone); font-weight: 600; }
+  #overlay .rules .y { color: var(--amber); } #overlay .rules .r { color: var(--red); } #overlay .rules .g { color: var(--gold); }
+  #overlay button {
+    font-family: "Bebas Neue", "Arial Narrow", sans-serif;
+    font-size: 26px; letter-spacing: 4px;
+    color: var(--ground); background: var(--amber);
+    border: none; padding: 12px 42px 10px; border-radius: 3px; cursor: pointer;
+    box-shadow: 0 0 28px rgba(255,201,61,.35);
+  }
+  #overlay button:hover { background: #ffd765; }
+  #overlay button:focus-visible { outline: 3px solid var(--bone); outline-offset: 3px; }
+  #verdict { display: none; }
+  @media (prefers-reduced-motion: no-preference) {
+    #overlay h1 { animation: flicker 4s infinite; }
+    @keyframes flicker { 0%,93%,100% {opacity:1} 94% {opacity:.7} 96% {opacity:1} 98% {opacity:.85} }
+  }
+</style>
+
+<canvas id="stage"></canvas>
+
+<div id="hud">
+  <div>
+    <div class="hud-title">THE ARENA GRID</div>
+    <div class="hud-sub" id="wave">warming up</div>
+  </div>
+  <div id="roster"></div>
+</div>
+
+<div id="pause" class="hidden">
+  <div class="pause-card">
+    <div class="pause-title">PAUSED</div>
+    <div class="pause-hint">press P or ESC to resume</div>
+  </div>
+</div>
+
+<div id="announce">
+  <div class="pat-no" id="patNo"></div>
+  <div class="pat-name" id="patName"></div>
+</div>
+
+<div id="overlay">
+  <div class="tagline">Top-down · Last athlete standing</div>
+  <h1 id="headline">THE ARENA GRID</h1>
+  <p class="rules" id="verdict"></p>
+  <p class="rules">
+    Move with <b>WASD</b> or <b>arrows</b>, <b>SPACE</b> to jump clear of the fire —
+    though some patterns burn too high to jump. The floor runs <b>75 attack patterns</b>:
+    <span class="y">yellow pulse</span> is your warning — get clear before it burns
+    <span class="r">red</span>. Touching red costs <b>8 points</b> per hit, with a short
+    mercy window between hits, and the floor only gets faster.
+    <span class="g">Falling orbs</span> are worth a single point — survival is about dodging,
+    not farming. Shoulder rivals into the fire; last athlete standing takes the arena.
+  </p>
+  <button id="startBtn">Enter the Arena</button>
+</div>
+
+<script>
+(() => {
+  "use strict";
+  const canvas = document.getElementById("stage");
+  const ctx = canvas.getContext("2d");
+  const overlay = document.getElementById("overlay");
+  const headline = document.getElementById("headline");
+  const verdict = document.getElementById("verdict");
+  const rosterEl = document.getElementById("roster");
+  const waveEl = document.getElementById("wave");
+  const announceEl = document.getElementById("announce");
+  const patNoEl = document.getElementById("patNo");
+  const patNameEl = document.getElementById("patName");
+  const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+  // ---- Config ----
+  const COLS = 13, ROWS = 9;
+  const WARN = 1.0;           // seconds of yellow before red
+  const HIT_DMG = 8;          // points lost per contact with red
+  const HIT_CD = 1.0;         // mercy window after each hit
+  const START_POINTS = 60;
+  const ORB_VALUE = 1;
+  const TEMPO = 0.7;          // global pattern clock — lower = slower floor
+  const CALM_GAP = 2.4;       // breather between patterns
+
+  let W = 0, H = 0, tile = 0, ox = 0, oy = 0;
+  function resize() {
+    W = canvas.width = innerWidth * devicePixelRatio;
+    H = canvas.height = innerHeight * devicePixelRatio;
+    canvas.style.width = innerWidth + "px";
+    canvas.style.height = innerHeight + "px";
+    ctx.setTransform(devicePixelRatio, 0, 0, devicePixelRatio, 0, 0);
+    tile = Math.min((innerWidth - 40) / COLS, (innerHeight - 90) / ROWS);
+    ox = (innerWidth - COLS * tile) / 2;
+    oy = (innerHeight - ROWS * tile) / 2 + 20;
+  }
+  addEventListener("resize", resize); resize();
+
+  // =====================================================================
+  //  PATTERN LIBRARY — each pattern is a pure function f(c, r, t) -> bool
+  //  "is this tile BURNING at pattern-time t?"  The engine derives the
+  //  yellow warning automatically by asking f one second into the future.
+  // =====================================================================
+  const CX = (COLS - 1) / 2, CY = (ROWS - 1) / 2;
+  const MAXD = Math.hypot(CX, CY);
+  const mod = (a, n) => ((a % n) + n) % n;
+  const dist = (c, r) => Math.hypot(c - CX, r - CY);
+  const mdist = (c, r) => Math.abs(c - CX) + Math.abs(r - CY);
+  const ang = (c, r) => Math.atan2(r - CY, c - CX);
+  const tri = (t, p) => { const u = mod(t, p) / p; return u < 0.5 ? u * 2 : 2 - u * 2; }; // 0→1→0
+  const hash = (x, y, k) => {
+    let n = (x * 374761393 + y * 668265263 + (Math.floor(k)) * 1274126177) | 0;
+    n = Math.imul(n ^ (n >>> 13), 1103515245);
+    return ((n ^ (n >>> 16)) >>> 0) / 4294967296;
+  };
+  // serpentine path index (boustrophedon through the whole grid)
+  const serp = (c, r) => r * COLS + (r % 2 ? COLS - 1 - c : c);
+  const NT = COLS * ROWS;
+  // spiral order, outside-in
+  const spiralOrder = (() => {
+    const o = Array(NT).fill(0);
+    let top = 0, bot = ROWS - 1, left = 0, right = COLS - 1, i = 0;
+    while (top <= bot && left <= right) {
+      for (let c = left; c <= right; c++) o[top * COLS + c] = i++;
+      top++;
+      for (let r = top; r <= bot; r++) o[r * COLS + right] = i++;
+      right--;
+      if (top <= bot) { for (let c = right; c >= left; c--) o[bot * COLS + c] = i++; bot--; }
+      if (left <= right) { for (let r = bot; r >= top; r--) o[r * COLS + left] = i++; left--; }
+    }
+    return o;
+  })();
+  const spiral = (c, r) => spiralOrder[r * COLS + c];
+  const nearCorner = (c, r, k, rad) => {
+    const kx = (k & 1) ? COLS - 1 : 0, ky = (k & 2) ? ROWS - 1 : 0;
+    return Math.hypot(c - kx, r - ky) < rad;
+  };
+
+  const PATTERNS = [
+    // --- sweeps & waves -------------------------------------------------
+    { name: "THE CURTAIN",      f: (c,r,t) => mod(c - t*4, COLS + 3) < 2 },
+    { name: "BACKDRAFT",        f: (c,r,t) => mod(-c - t*4, COLS + 3) < 2 },
+    { name: "THE GUILLOTINE",   f: (c,r,t) => mod(r - t*3.4, ROWS + 3) < 1.8 },
+    { name: "RISING FLOOR",     f: (c,r,t) => mod(-r - t*3.4, ROWS + 3) < 1.8 },
+    { name: "SCISSORS",         f: (c,r,t) => mod(c - t*3.6, COLS + 4) < 1.6 || mod(-c - t*3.6 - 6, COLS + 4) < 1.6 },
+    { name: "DIAGONAL RAIN",    f: (c,r,t) => mod(c + r - t*3.5, 10) < 2.2 },
+    { name: "COUNTER RAIN",     f: (c,r,t) => mod(c - r + t*3.5, 10) < 2.2 },
+    { name: "THE CHEVRON",      f: (c,r,t) => mod(r + Math.abs(c - CX) - t*2.6, 8) < 1.7 },
+    { name: "ARROWHEAD",        f: (c,r,t) => mod(-r + Math.abs(c - CX) + t*2.6, 8) < 1.7 },
+    { name: "BARBER POLE",      f: (c,r,t) => mod(c + r - t*2.5, 9) < 2.2 },
+    // --- rings & rotation -----------------------------------------------
+    { name: "THE RIPPLE",       f: (c,r,t) => mod(dist(c,r) - t*2.4, 7) < 1.4 },
+    { name: "IMPLOSION",        f: (c,r,t) => mod(dist(c,r) + t*2.4, 7) < 1.4 },
+    { name: "DIAMONDBACK",      f: (c,r,t) => mod(mdist(c,r) - t*2.5, 8) < 1.6 },
+    { name: "CORNER SHOCK",     f: (c,r,t) => {
+        const k = Math.floor(t / 6) % 4;
+        const kx = (k & 1) ? COLS - 1 : 0, ky = (k & 2) ? ROWS - 1 : 0;
+        return mod(Math.hypot(c - kx, r - ky) - t*2.8, 8) < 1.7; } },
+    { name: "THE PINWHEEL",     f: (c,r,t) => dist(c,r) > 1 && mod(ang(c,r) - t*1.0, Math.PI) < 0.5 },
+    { name: "FOUR BLADES",      f: (c,r,t) => dist(c,r) > 1 && mod(ang(c,r) + t*0.5, Math.PI/2) < 0.36 },
+    { name: "THE RADAR",        f: (c,r,t) => dist(c,r) > 0.8 && mod(ang(c,r) - t*1.1, Math.PI*2) < 0.85 },
+    { name: "HALF MOON",        f: (c,r,t) => mod(ang(c,r) - t*0.55, Math.PI*2) < Math.PI },
+    { name: "THE GALAXY",       f: (c,r,t) => mod(ang(c,r)*2 + dist(c,r)*0.9 - t*1.2, Math.PI) < 0.45 },
+    // --- grids & checkers -----------------------------------------------
+    { name: "CHECKMATE",        f: (c,r,t) => (c + r + Math.floor(t/2)) % 2 === 0 },
+    { name: "BIG CHECKER",      f: (c,r,t) => (Math.floor(c/2) + Math.floor(r/2) + Math.floor(t/2.4)) % 2 === 0 },
+    { name: "PIANO KEYS",       f: (c,r,t) => (c + Math.floor(t/1.8)) % 2 === 0 },
+    { name: "THE LADDER",       f: (c,r,t) => (r + Math.floor(t/1.8)) % 2 === 0 },
+    { name: "TRIPLE THREAT",    f: (c,r,t) => c % 3 === Math.floor(t/1.4) % 3 },
+    { name: "STATIC",           f: (c,r,t) => hash(c, r, t/2) < 0.26 },
+    { name: "POPCORN",          f: (c,r,t) => hash(c, r, t/1.2) < 0.15 },
+    { name: "GLITCH BLOCKS",    f: (c,r,t) => hash(c >> 1, r >> 1, t/1.7) < 0.3 },
+    { name: "COLUMN RAIN",      f: (c,r,t) => hash(c, 0, t/1.2) < 0.25 },
+    { name: "ROW SURGE",        f: (c,r,t) => hash(0, r, t/1.3) < 0.3 },
+    // --- corridors & tunnels (run or burn) ------------------------------
+    { name: "THE SERPENT",      f: (c,r,t) => { const d = mod(serp(c,r) - t*4.5, NT); return d > 18; } },
+    { name: "SERPENT REVERSED", f: (c,r,t) => { const d = mod(-serp(c,r) - t*4.5, NT); return d > 18; } },
+    { name: "SINE RIVER",       f: (c,r,t) => Math.abs(r - (CY + 2.8*Math.sin(c*0.7 + t*1.1))) > 1.4 },
+    { name: "TWIN RIVERS",      f: (c,r,t) => {
+        const a = Math.abs(r - (CY + 2.6*Math.sin(c*0.6 + t*1.4)));
+        const b = Math.abs(r - (CY + 2.6*Math.sin(c*0.6 + t*1.4 + Math.PI)));
+        return Math.min(a, b) > 1.1; } },
+    { name: "THE GATE",         f: (c,r,t) => {
+        const sweep = COLS + 5, x = mod(t*3.2, sweep) - 2;
+        const gapR = Math.floor(hash(1, 1, t*3.2/sweep) * ROWS);
+        return Math.abs(c - x) < 1.1 && Math.abs(r - gapR) > 1.2; } },
+    { name: "DOUBLE GATES",     f: (c,r,t) => {
+        const sweep = COLS + 6;
+        const x1 = mod(t*2.8, sweep) - 2, g1 = Math.floor(hash(2, 7, t*2.8/sweep) * ROWS);
+        const x2 = COLS + 2 - mod(t*2.8 + 7, sweep), g2 = Math.floor(hash(5, 3, (t*2.8 + 7)/sweep) * ROWS);
+        return (Math.abs(c - x1) < 1 && Math.abs(r - g1) > 1.2) || (Math.abs(c - x2) < 1 && Math.abs(r - g2) > 1.2); } },
+    { name: "SAFE LANE",        f: (c,r,t) => mod(c - r - t*2.2, 10) >= 3 },
+    { name: "THE LATTICE",      f: (c,r,t) => !(r % 3 === Math.floor(t/2) % 3 || c % 4 === Math.floor(t/1.7) % 4) },
+    { name: "CROSSROADS",       f: (c,r,t) => {
+        // the safe cross glides back and forth — never wraps, never teleports
+        const gc = tri(t, 16) * (COLS - 1), gr = tri(t, 11) * (ROWS - 1);
+        return Math.abs(c - gc) > 0.75 && Math.abs(r - gr) > 0.75; } },
+    { name: "THE ELEVATOR",     f: (c,r,t) => Math.abs(r - (1 + tri(t, 9)*(ROWS - 3))) > 1.2 },
+    { name: "SIDE SCROLLER",    f: (c,r,t) => Math.abs(c - (1 + tri(t, 10)*(COLS - 3))) > 1.4 },
+    // --- crowding & squeeze (push your rivals out) ----------------------
+    // both close all the way down to a single safe line, holding the squeeze briefly
+    { name: "THE VICE",         f: (c,r,t) => { const k = CX * Math.min(1, tri(t, 11) * 1.25); return c < k - 0.5 || c > COLS - 1 - k + 0.5; } },
+    { name: "THE PRESS",        f: (c,r,t) => { const k = CY * Math.min(1, tri(t, 10) * 1.25); return r < k - 0.5 || r > ROWS - 1 - k + 0.5; } },
+    { name: "SHRINKING BOX",    f: (c,r,t) => { const k = tri(t, 11); return Math.abs(c - CX) > CX - k*(CX - 1.5) || Math.abs(r - CY) > CY - k*(CY - 1.2) ; } },
+    { name: "THE ZONE",         f: (c,r,t) => {
+        const zx = CX + (CX - 2)*Math.sin(t*0.45), zy = CY + (CY - 1.5)*Math.sin(t*0.7 + 1);
+        return Math.hypot(c - zx, r - zy) > 2.4 + 1.6*tri(t, 12); } },
+    { name: "THE SHEPHERD",     f: (c,r,t) => {
+        const zx = CX + (CX - 1.8)*Math.sin(t*0.55), zy = CY + (CY - 1.3)*Math.sin(t*0.85 + 2);
+        return Math.hypot(c - zx, r - zy) > 2.2; } },
+    { name: "TWO TRIBES",       f: (c,r,t) => {
+        const u = tri(t, 14), ax = 2 + u*(COLS - 5), bx = COLS - 3 - u*(COLS - 5);
+        return Math.hypot(c - ax, r - CY) > 2.1 && Math.hypot(c - bx, r - CY) > 2.1; } },
+    { name: "FOUR CORNERS",     f: (c,r,t) => {
+        // the safe refuge patrols the perimeter corner to corner —
+        // it never jumps, so you can always walk with it
+        const W = COLS - 1, Hh = ROWS - 1, L = 2 * (W + Hh);
+        const s = mod(t*2.6, L);
+        let px, py;
+        if (s < W) { px = s; py = 0; }
+        else if (s < W + Hh) { px = W; py = s - W; }
+        else if (s < 2*W + Hh) { px = W - (s - W - Hh); py = Hh; }
+        else { px = 0; py = Hh - (s - 2*W - Hh); }
+        return Math.hypot(c - px, r - py) > 3; } },
+    { name: "THE ROULETTE",     f: (c,r,t) => {
+        // the next quadrant opens 1.4s before the current one closes,
+        // leaving time to cross even from the far corner
+        const E = 3.8, seq = [0, 1, 3, 2];
+        const k = Math.floor(t / E), p = mod(t, E);
+        const qc = (c <= CX ? 0 : 1) + (r <= CY ? 0 : 2);
+        if (qc === seq[k % 4]) return false;
+        if (qc === seq[(k + 1) % 4] && p > E - 1.4) return false;
+        return true; } },
+    { name: "INSIDE OUT",       f: (c,r,t) => {
+        // an all-clear beat between swaps covers the center↔edge commute
+        const p = mod(t, 3.6), inner = dist(c,r) < 3;
+        return p < 2.4 && (Math.floor(t/3.6) % 2 ? inner : !inner); } },
+    { name: "COIN FLIP",        f: (c,r,t) => {
+        // all-clear beat between flips: time to cross the midline
+        const p = mod(t, 3.4);
+        return p < 2.2 && (c < CX) === (Math.floor(t/3.4) % 2 === 0); } },
+    // --- spectacle ------------------------------------------------------
+    { name: "HEARTBEAT",        f: (c,r,t) => mod(t, 4.5) > 3.1 && mod(t, 4.5) < 3.8 && hash(c, r, t/4.5) >= 0.14 },
+    { name: "WHACK-A-SAFE",     f: (c,r,t) => hash(c, r, t/3.8) >= 0.22 },
+    // a short comet of fire traces the spiral path rim-to-center
+    { name: "SPIRAL LOCKDOWN",  f: (c,r,t) => { const d = t*13 - spiral(c,r); return d > 0 && d < 13; } },
+    { name: "HIGH TIDE",        f: (c,r,t) => r > ROWS - 1 - tri(t, 9)*(ROWS - 2) + 0.5 },
+    { name: "RIPTIDE",          f: (c,r,t) => { const k = tri(t, 10)*10; const s = c + r; return s < k - 0.5 || s > 20 - k + 0.5; } },
+    // --- splitters: the pack is divided and herded down paths (no air escape) ---
+    { name: "FORKED ROADS",     noJump: true, f: (c,r,t) => {
+        const a = Math.abs(c - (3 + 1.6*Math.sin(t*0.9 + r*0.5)));
+        const b = Math.abs(c - (COLS - 4 + 1.6*Math.sin(t*0.9 + Math.PI + r*0.5)));
+        return Math.min(a, b) > 1.2; } },
+    { name: "TWIN ORBITS",      noJump: true, f: (c,r,t) => {
+        const a1 = t*0.9, a2 = a1 + Math.PI;
+        const d1 = Math.hypot(c - (CX - 3.5 + 2*Math.cos(a1)), r - (CY + 1.6*Math.sin(a1)));
+        const d2 = Math.hypot(c - (CX + 3.5 + 2*Math.cos(a2)), r - (CY + 1.6*Math.sin(a2)));
+        return Math.min(d1, d2) > 1.9; } },
+    { name: "THE CAUSEWAYS",    noJump: true, f: (c,r,t) => {
+        const lane = r === 1 || r === 4 || r === 7;
+        const door = Math.abs(c - (1 + tri(t, 12)*(COLS - 3))) < 0.75;
+        if (!lane && !door) return true;
+        if (!lane) return false;
+        return mod(c - t*2.8 + r*4, 11) < 1.4; } }, // traffic sweeping the lanes
+    { name: "SPLIT STREAMS",    noJump: true, f: (c,r,t) => {
+        const s = mod(c + r - t*2, 14);
+        return s >= 2.6 && mod(s - 7, 14) >= 2.6; } },
+    { name: "THE Y JUNCTION",   noJump: true, f: (c,r,t) => {
+        const fx = 3.5 + 2*Math.sin(t*0.5);
+        if (c < fx) return Math.abs(r - CY) > 1.2;
+        const up = Math.abs(r - (CY - (c - fx)*0.65)), dn = Math.abs(r - (CY + (c - fx)*0.65));
+        return Math.min(up, dn) > 1.2; } },
+    { name: "QUADRANT CELLS",   noJump: true, f: (c,r,t) => {
+        if (Math.abs(c - CX) < 0.6 || Math.abs(r - CY) < 0.6) return true; // burning walls
+        const qx = c < CX ? CX/2 : CX + CX/2, qy = r < CY ? CY/2 : CY + CY/2;
+        const q = (c < CX ? 0 : 1) + (r < CY ? 0 : 2);
+        const a = t*0.8 + q*1.6;
+        return Math.hypot(c - (qx + 1.6*Math.cos(a)), r - (qy + 1.1*Math.sin(a))) > 2; } },
+    { name: "CONVEYOR BELTS",   noJump: true, f: (c,r,t) =>
+        mod(c + (r % 2 ? t*2.5 : -t*2.5) + r*1.7, 7) < 2.2 },
+    { name: "THE BRAID",        noJump: true, f: (c,r,t) => {
+        const w = 2.5*Math.sin(c*0.55 + t*1.1);
+        return Math.abs(r - (CY + w)) > 1.1 && Math.abs(r - (CY - w)) > 1.1; } },
+    { name: "CELL BLOCKS",      noJump: true, f: (c,r,t) => {
+        const wall = c % 4 === 3 || r % 3 === 2;
+        return wall && (c + r + Math.floor(t/1.5)) % 5 !== 0; } }, // doors wander
+    { name: "PILGRIMAGE",       noJump: true, f: (c,r,t) =>
+        Math.abs((c + r) - tri(t, 14)*(COLS + ROWS - 2)) > 2.5 },
+    // --- duels: tiny refuges, pulsing floor — shove or be shoved (no air escape) ---
+    { name: "KING OF THE HILL", noJump: true, f: (c,r,t) => {
+        const hx = CX + 3*Math.sin(t*0.5), hy = CY + 2.2*Math.sin(t*0.8 + 1);
+        return Math.hypot(c - hx, r - hy) > 1.05 && mod(t, 2) < 1; } },
+    { name: "MUSICAL CHAIRS",   noJump: true, f: (c,r,t) => {
+        const k = Math.floor(t/4.5);
+        for (let i = 0; i < 3; i++) {
+          const px = 1 + hash(i, 3, k)*(COLS - 3), py = 1 + hash(i, 5, k)*(ROWS - 3);
+          if (Math.hypot(c - px, r - py) < 1.0) return false;
+        }
+        return mod(t, 2.2) < 1.1; } },
+    { name: "THE PEDESTAL",     noJump: true, f: (c,r,t) =>
+        dist(c,r) > 1.1 && mod(dist(c,r) + t*2.4, 5) < 1.3 },
+    { name: "LIFEBOAT",         noJump: true, f: (c,r,t) => {
+        const x = 1.5 + tri(t, 12)*(COLS - 3);
+        if (Math.abs(c - x) < 1.4 && Math.abs(r - CY) < 0.9) return false;
+        return mod(c + r - t*2, 6) < 2; } },
+    { name: "SUMO RING",        noJump: true, f: (c,r,t) => {
+        const R = 1.2 + tri(t, 11)*3.3;
+        return Math.abs(dist(c,r) - R) > 0.65 && mod(t, 2) < 1; } },
+    { name: "THE THRONE",       noJump: true, f: (c,r,t) => {
+        const W = COLS - 1, Hh = ROWS - 1, L = 2*(W + Hh);
+        const s = mod(t*2.2, L);
+        let px, py;
+        if (s < W) { px = s; py = 0; }
+        else if (s < W + Hh) { px = W; py = s - W; }
+        else if (s < 2*W + Hh) { px = W - (s - W - Hh); py = Hh; }
+        else { px = 0; py = Hh - (s - 2*W - Hh); }
+        return Math.hypot(c - px, r - py) > 1.05 && mod(t, 1.9) < 0.95; } },
+    { name: "TUG OF WAR",       noJump: true, f: (c,r,t) => {
+        const gc = CX + 4.5*Math.sin(t*0.45);
+        return Math.abs(c - gc) > 0.6 && mod(t, 2.1) < 1.05; } },
+    { name: "LAST STAND",       noJump: true, f: (c,r,t) => {
+        const cx = CX + 2.5*Math.sin(t*0.42), cy = CY + 1.8*Math.sin(t*0.66 + 2);
+        const R = 3 - tri(t, 12)*2.1;
+        return Math.hypot(c - cx, r - cy) > R && mod(t, 1.8) < 0.9; } },
+    { name: "THE SPOTLIGHT",    noJump: true, f: (c,r,t) => {
+        const a = t*0.55;
+        const d1 = Math.hypot(c - (CX + 3.6*Math.cos(a)), r - (CY + 2.6*Math.sin(a)));
+        const d2 = Math.hypot(c - (CX - 3.6*Math.cos(a)), r - (CY - 2.6*Math.sin(a)));
+        return Math.min(d1, d2) > 1.0 && mod(t, 2) < 1; } },
+    { name: "NARROW BRIDGE",    noJump: true, f: (c,r,t) => {
+        if (Math.abs(r - CY) > 0.4) return mod(t, 2.3) < 1.15;    // the water pulses
+        return mod(c - t*2.6, COLS + 3) < 1; } },                  // traffic on the bridge
+  ];
+
+  // ---- State ----
+  let tiles, athletes, orbs, particles, elapsed, running = false, paused = false, last = 0;
+  let patOrder, patCursor, patT, calm, calmT, speed, patCount, curPat;
+  let painLevel = 0, shakeT = 0;
+
+  const NAMES = ["YOU", "VEGA", "CRUZ", "MOSS"];
+  const COLORS = ["#ffc93d", "#5ec8e5", "#b98ef0", "#7fd98a"];
+  const SKINS = ["#e8b48a", "#8a5a3b", "#c98f6a", "#5f3d28"];
+  // AI skill: reaction time, how far ahead they read the pattern, decision noise
+  const SKILLS = [
+    null, // the player
+    { think: 0.12, depth: 3, noise: 2 },  // VEGA — sharp
+    { think: 0.16, depth: 3, noise: 4 },  // CRUZ — solid
+    { think: 0.22, depth: 2, noise: 6 },  // MOSS — streaky
+  ];
+
+  function reset() {
+    tiles = Array.from({ length: NT }, () => ({ phase: "idle", t: 0, soon: 0, rel: false }));
+    athletes = NAMES.map((name, i) => ({
+      name, color: COLORS[i], skin: SKINS[i],
+      x: ox + tile * (2 + (i % 2) * (COLS - 4) + 0.5),
+      y: oy + tile * (2 + Math.floor(i / 2) * (ROWS - 4) + 0.5),
+      vx: 0, vy: 0, face: 0, pts: START_POINTS, alive: true,
+      ai: i !== 0, skill: SKILLS[i], think: 0, tx: 0, ty: 0, lunge: 0, collapse: 0, hurt: 0, dmgCd: 0,
+      jump: 0,
+    }));
+    orbs = []; particles = [];
+    elapsed = 0; painLevel = 0; shakeT = 0;
+    patOrder = PATTERNS.map((_, i) => i);
+    for (let i = patOrder.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [patOrder[i], patOrder[j]] = [patOrder[j], patOrder[i]];
+    }
+    patCursor = -1; patCount = 0; curPat = null;
+    calm = true; calmT = 1.2; patT = 0; speed = 1;
+    buildRoster();
+  }
+
+  // ---- HUD ----
+  let chips = [];
+  function buildRoster() {
+    rosterEl.innerHTML = "";
+    chips = athletes.map((a, i) => {
+      const el = document.createElement("div");
+      el.className = "chip" + (i === 0 ? " me" : "");
+      el.innerHTML = `<span class="dot" style="background:${a.color}"></span>${a.name} <span class="pts"></span>`;
+      rosterEl.appendChild(el);
+      return el;
+    });
+  }
+  function updateRoster() {
+    athletes.forEach((a, i) => {
+      chips[i].querySelector(".pts").textContent = Math.max(0, Math.ceil(a.pts));
+      chips[i].classList.toggle("dead", !a.alive);
+      chips[i].classList.toggle("hurt", a.alive && a.hurt > 0);
+    });
+    const spect = athletes[0].alive ? "" : "eliminated — spectating · ";
+    waveEl.textContent = spect + (curPat
+      ? `pattern #${patCount} · ${curPat.name.toLowerCase()} · speed ${speed.toFixed(1)}×`
+      : "the floor is thinking…");
+  }
+  function announce(pat, n) {
+    patNoEl.textContent = `pattern ${String(n).padStart(2, "0")} / ${PATTERNS.length}`
+      + (pat.noJump ? " · ⚠ jumps won't save you" : "");
+    patNameEl.textContent = pat.name;
+    announceEl.classList.remove("show");
+    void announceEl.offsetWidth; // restart the CSS animation
+    announceEl.classList.add("show");
+  }
+
+  // ---- Input ----
+  const keys = {};
+  addEventListener("keydown", e => {
+    const k = e.key.toLowerCase();
+    keys[k] = true;
+    if (["arrowup","arrowdown","arrowleft","arrowright"," "].includes(k)) e.preventDefault();
+    if ((k === "p" || k === "escape") && running && !e.repeat) {
+      paused = !paused;
+      document.getElementById("pause").classList.toggle("hidden", !paused);
+    }
+    if (k === " " && running && !paused && !e.repeat) tryJump(athletes[0]);
+  });
+  addEventListener("keyup", e => keys[e.key.toLowerCase()] = false);
+
+  // ---- Jumping: hop over burning tiles (and other athletes) ----
+  // No cooldown — the moment you land, you can jump again.
+  const JUMP_DUR = 0.45;
+  function tryJump(a) {
+    if (!a.alive || a.jump > 0) return;
+    a.jump = JUMP_DUR;
+  }
+
+  // ---- Helpers ----
+  const tileIndexAt = (x, y) => {
+    const c = Math.floor((x - ox) / tile), r = Math.floor((y - oy) / tile);
+    return (c < 0 || c >= COLS || r < 0 || r >= ROWS) ? -1 : r * COLS + c;
+  };
+  const tileAt = (x, y) => { const i = tileIndexAt(x, y); return i < 0 ? null : tiles[i]; };
+  const tileCenter = i => ({
+    x: ox + (i % COLS) * tile + tile / 2,
+    y: oy + Math.floor(i / COLS) * tile + tile / 2,
+  });
+
+  // ---- Floor engine: evaluates the active pattern, derives warnings ----
+  // A tile warns if it will burn at ANY moment within the next WARN seconds
+  // (sampled at 4 points), so yellow always runs continuously into red.
+  // `soon` ∈ (0..1] marks how imminent the burn is and drives the visuals.
+  const LOOKAHEAD_STEPS = 4;
+  function warnScan(f, c, r, base, horizon) {
+    for (let k = 1; k <= LOOKAHEAD_STEPS; k++) {
+      if (f(c, r, base + horizon * k / LOOKAHEAD_STEPS)) return (LOOKAHEAD_STEPS - k + 1) / LOOKAHEAD_STEPS;
+    }
+    return 0;
+  }
+  function directFloor(dt) {
+    const PAT_DUR = 13;
+    const tempo = speed * TEMPO;
+    if (calm) {
+      calmT -= dt;
+      const next = PATTERNS[patOrder[(patCursor + 1) % patOrder.length]];
+      // preview warnings for the incoming pattern during the last second of calm
+      const horizon = Math.max(0, WARN - calmT) * tempo;
+      for (let i = 0; i < NT; i++) {
+        const c = i % COLS, r = (i / COLS) | 0;
+        const soon = horizon > 0 ? warnScan(next.f, c, r, 0, horizon) : 0;
+        setPhase(tiles[i], soon ? "warn" : "idle", dt, soon);
+      }
+      if (calmT <= 0) {
+        calm = false; patT = 0;
+        patCursor = (patCursor + 1) % patOrder.length;
+        curPat = next; patCount++;
+        // the floor keeps accelerating — sooner or later it wins
+        speed = 1 + patCount * 0.08;
+        announce(curPat, ((patCount - 1) % PATTERNS.length) + 1);
+      }
+      return;
+    }
+    patT += dt * tempo;
+    if (patT >= PAT_DUR * tempo) { calm = true; calmT = CALM_GAP; curPatEnded(); return; }
+    for (let i = 0; i < NT; i++) {
+      const c = i % COLS, r = (i / COLS) | 0;
+      const tl = tiles[i];
+      if (curPat.f(c, r, patT)) {
+        // EARLY RELEASE: a long burn that is about to end goes dark one full
+        // warning ahead of schedule, so the next refuge opens while the old
+        // one is still only warning — escape is always possible. Short flash
+        // burns (younger than 0.5s) run their natural course.
+        const endingSoon = !curPat.f(c, r, patT + WARN * tempo);
+        if (tl.rel || (endingSoon && tl.phase === "burn" && tl.t >= 0.5)) {
+          tl.rel = true;
+          setPhase(tl, "idle", dt, 0);
+        } else {
+          setPhase(tl, "burn", dt, 1);
+        }
+        continue;
+      }
+      tl.rel = false;
+      const soon = warnScan(curPat.f, c, r, patT, WARN * tempo);
+      setPhase(tl, soon ? "warn" : "idle", dt, soon);
+    }
+  }
+  function curPatEnded() {
+    for (const t of tiles) { t.rel = false; setPhase(t, "idle", 0, 0); }
+  }
+  function setPhase(t, phase, dt, soon) {
+    if (t.phase !== phase) { t.phase = phase; t.t = 0; } else t.t += dt;
+    t.soon = soon;
+  }
+
+  // ---- Orbs ----
+  let orbTimer = 0;
+  function directOrbs(dt) {
+    orbTimer -= dt;
+    if (orbTimer <= 0) {
+      orbTimer = Math.max(0.7, 1.8 - patCount * 0.05);
+      // prefer dropping onto currently-safe tiles
+      let i = Math.floor(Math.random() * NT);
+      for (let tries = 0; tries < 10; tries++) {
+        const j = Math.floor(Math.random() * NT);
+        if (tiles[j].phase === "idle") { i = j; break; }
+      }
+      const c = tileCenter(i);
+      orbs.push({ x: c.x, y: c.y, drop: 1, age: 0 });
+    }
+    for (const o of orbs) {
+      o.age += dt;
+      if (o.drop > 0) o.drop = Math.max(0, o.drop - dt * 1.6);
+    }
+  }
+
+  // ---- Athlete brains & physics ----
+  function steer(a, dt) {
+    const SPEED = tile * 4.2;
+    let dx = 0, dy = 0;
+    if (!a.ai) {
+      if (keys["w"] || keys["arrowup"]) dy -= 1;
+      if (keys["s"] || keys["arrowdown"]) dy += 1;
+      if (keys["a"] || keys["arrowleft"]) dx -= 1;
+      if (keys["d"] || keys["arrowright"]) dx += 1;
+    } else {
+      a.think -= dt;
+      const here = tileAt(a.x, a.y);
+      const danger = here && here.phase !== "idle";
+      if (a.think <= 0 || danger) {
+        a.think = a.skill.think;
+        // score every reachable tile: how safe is it NOW, how long does it
+        // STAY safe (real pattern lookahead), how far, how crowded, any orb
+        const step = speed * TEMPO;
+        let bi = -1, bs = -Infinity;
+        for (let i = 0; i < NT; i++) {
+          const tl = tiles[i];
+          if (tl.phase === "burn") continue;
+          const c = i % COLS, rr = (i / COLS) | 0;
+          const cc = tileCenter(i);
+          const d = Math.hypot(cc.x - a.x, cc.y - a.y) / tile;
+          if (d > 7.5) continue;
+          let s = 0;
+          if (tl.phase === "warn") s -= 35 * (tl.soon || 0.5);
+          if (curPat && !calm) {
+            // peek into the pattern's future: tiles that stay safe score high
+            for (let k = 1; k <= a.skill.depth; k++) {
+              if (curPat.f(c, rr, patT + k * 0.7 * step)) s -= 20 / k;
+            }
+          }
+          s -= d * 6; // closer is better
+          // don't path through fire to get there
+          const mi = tileIndexAt((a.x + cc.x) / 2, (a.y + cc.y) / 2);
+          if (mi >= 0 && tiles[mi].phase === "burn") s -= 22;
+          // light crowd avoidance so the pack doesn't stack on one tile
+          for (const o of athletes) {
+            if (o !== a && o.alive && Math.hypot(o.x - cc.x, o.y - cc.y) < tile) s -= 4;
+          }
+          // orbs are worth a nibble, never a detour into danger
+          for (const o of orbs) {
+            if (o.drop === 0 && Math.hypot(o.x - cc.x, o.y - cc.y) < tile * 0.6) s += 5;
+          }
+          s += Math.random() * a.skill.noise;
+          if (s > bs) { bs = s; bi = i; }
+        }
+        if (bi >= 0) { const cc = tileCenter(bi); a.tx = cc.x; a.ty = cc.y; }
+        if (danger) a.lunge = 0.2;
+      }
+      const d = Math.hypot(a.tx - a.x, a.ty - a.y);
+      if (d > 4) { dx = (a.tx - a.x) / d; dy = (a.ty - a.y) / d; }
+    }
+    const mag = Math.hypot(dx, dy) || 1;
+    let boost = a.lunge > 0 ? 1.9 : 1;
+    if (a.jump > 0) boost = Math.max(boost, 1.35); // a hop carries you forward
+    a.lunge = Math.max(0, a.lunge - dt);
+    a.jump = Math.max(0, a.jump - dt);
+    a.vx = (dx / mag) * SPEED * boost;
+    a.vy = (dy / mag) * SPEED * boost;
+    if (dx || dy) a.face = Math.atan2(dy, dx);
+    // AI: hop deliberately when the next stride lands in fire (if jumps help here)
+    if (a.ai && a.jump <= 0 && (a.vx || a.vy) && !(curPat && curPat.noJump)) {
+      const ahead = tileAt(a.x + a.vx * 0.22, a.y + a.vy * 0.22);
+      if (ahead && ahead.phase === "burn") tryJump(a);
+    }
+    a.x += a.vx * dt;
+    a.y += a.vy * dt;
+  }
+
+  function collideAndClamp() {
+    const RAD = tile * 0.27;
+    const live = athletes.filter(a => a.alive && a.jump <= 0); // airborne athletes sail over bodies
+    for (let i = 0; i < live.length; i++) for (let j = i + 1; j < live.length; j++) {
+      const a = live[i], b = live[j];
+      let dx = b.x - a.x, dy = b.y - a.y;
+      let d = Math.hypot(dx, dy);
+      if (d < RAD * 2) {
+        if (d < 0.01) { dx = 1; dy = 0; d = 1; }
+        const push = (RAD * 2 - d) / 2;
+        a.x -= (dx / d) * push; a.y -= (dy / d) * push;
+        b.x += (dx / d) * push; b.y += (dy / d) * push;
+      }
+    }
+    for (const a of athletes) {
+      a.x = Math.min(ox + COLS * tile - 14, Math.max(ox + 14, a.x));
+      a.y = Math.min(oy + ROWS * tile - 14, Math.max(oy + 14, a.y));
+    }
+  }
+
+  function update(dt) {
+    elapsed += dt;
+    directFloor(dt);
+    directOrbs(dt);
+    for (const a of athletes) {
+      if (!a.alive) { a.collapse = Math.min(1, a.collapse + dt * 2); continue; }
+      steer(a, dt);
+    }
+    collideAndClamp();
+    for (const a of athletes) {
+      if (!a.alive) continue;
+      const here = tileAt(a.x, a.y);
+      // airborne = untouchable, unless this pattern's burn reaches high
+      const burning = here && here.phase === "burn" && (a.jump <= 0 || (curPat && curPat.noJump));
+      a.dmgCd = Math.max(0, a.dmgCd - dt);
+      if (burning && a.dmgCd <= 0) {
+        // one discrete hit, then a mercy window before red can hurt again
+        a.pts -= HIT_DMG;
+        a.dmgCd = HIT_CD;
+        a.hurt = 0.35;
+        particles.push({ kind: "dmg", x: a.x + (Math.random()-0.5)*10, y: a.y - tile*0.3,
+                         text: "-" + HIT_DMG, age: 0, life: 0.9 });
+        particles.push({ kind: "ring", x: a.x, y: a.y, age: 0, life: 0.5, color: "255,70,50" });
+      }
+      a.hurt = Math.max(0, a.hurt - dt);
+      for (let i = orbs.length - 1; i >= 0; i--) {
+        const o = orbs[i];
+        if (o.drop === 0 && Math.hypot(o.x - a.x, o.y - a.y) < tile * 0.42) {
+          a.pts += ORB_VALUE; orbs.splice(i, 1);
+          particles.push({ kind: "dmg", x: a.x, y: a.y - tile*0.35, text: "+" + ORB_VALUE,
+                           age: 0, life: 0.8, good: true });
+          particles.push({ kind: "ring", x: o.x, y: o.y, age: 0, life: 0.4, color: "255,217,119" });
+        }
+      }
+      if (a.pts <= 0) {
+        a.pts = 0; a.alive = false;
+        particles.push({ kind: "ring", x: a.x, y: a.y, age: 0, life: 0.9, color: "233,229,218" });
+      }
+    }
+    // player pain level drives the screen vignette + shake
+    const me = athletes[0];
+    const meBurning = me.alive && (me.jump <= 0 || (curPat && curPat.noJump)) && (tileAt(me.x, me.y)?.phase === "burn");
+    painLevel += ((meBurning ? 1 : 0) - painLevel) * Math.min(1, dt * (meBurning ? 14 : 4));
+    if (meBurning && !reducedMotion) shakeT = 0.1;
+    shakeT = Math.max(0, shakeT - dt);
+    for (let i = particles.length - 1; i >= 0; i--) {
+      const p = particles[i];
+      p.age += dt;
+      if (p.age > p.life) particles.splice(i, 1);
+    }
+    updateRoster();
+    // the match runs until a single athlete remains — fall early and you spectate
+    const alive = athletes.filter(a => a.alive);
+    if (alive.length <= 1) endGame(alive[0] || null);
+  }
+
+  function endGame(winner) {
+    running = false;
+    overlay.classList.remove("hidden");
+    verdict.style.display = "block";
+    if (winner === athletes[0]) {
+      headline.textContent = "LAST ONE STANDING";
+      verdict.innerHTML = `You outlived the pack through <b>${patCount}</b> floor pattern${patCount === 1 ? "" : "s"}. Final score: <b>${Math.ceil(winner.pts)}</b> after ${Math.floor(elapsed)}s.`;
+    } else if (winner) {
+      headline.textContent = `${winner.name} TAKES THE ARENA`;
+      verdict.innerHTML = `The floor claimed you during <b>${curPat ? curPat.name : "the calm"}</b>. <b>${winner.name}</b> outlasted everyone with <b>${Math.ceil(winner.pts)}</b> points after ${Math.floor(elapsed)}s.`;
+    } else {
+      headline.textContent = "THE FLOOR WINS";
+      verdict.innerHTML = `Every athlete burned out by ${Math.floor(elapsed)}s. The arena stands empty.`;
+    }
+    document.getElementById("startBtn").textContent = "Run It Back";
+  }
+
+  // ---- Render ----
+  function draw() {
+    ctx.save();
+    if (shakeT > 0) ctx.translate((Math.random()-0.5)*5, (Math.random()-0.5)*5);
+    ctx.fillStyle = "#0a0c10";
+    ctx.fillRect(-10, -10, innerWidth + 20, innerHeight + 20);
+
+    // floor
+    for (let r = 0; r < ROWS; r++) for (let c = 0; c < COLS; c++) {
+      const t = tiles[r * COLS + c];
+      const x = ox + c * tile, y = oy + r * tile, g = 1.5;
+      if (t.phase === "warn") {
+        // distant warnings stay faint amber; the tile only runs hot right before ignition
+        const soon = t.soon || 0.25;
+        const heat = soon * soon; // keep early warnings visually far from red
+        const pulse = 0.45 + 0.55 * Math.abs(Math.sin(t.t * (6 + 8 * heat)));
+        const G = Math.round(201 - 100 * heat), B = Math.round(61 - 35 * heat);
+        ctx.fillStyle = `rgba(255,${G},${B},${0.08 + (0.18 + 0.4 * heat) * pulse})`;
+        ctx.fillRect(x + g, y + g, tile - g * 2, tile - g * 2);
+        ctx.strokeStyle = `rgba(255,${G + 20},${B + 40},${(0.35 + 0.65 * heat) * pulse})`;
+        ctx.lineWidth = 1.5 + 1.5 * heat;
+        ctx.strokeRect(x + 3, y + 3, tile - 6, tile - 6);
+      } else if (t.phase === "burn") {
+        const flare = t.t < 0.15 ? 1 : 0.75 + 0.25 * Math.sin(t.t * 14);
+        ctx.fillStyle = "#6e0e0a";
+        ctx.fillRect(x + g, y + g, tile - g * 2, tile - g * 2);
+        ctx.fillStyle = `rgba(255,49,41,${0.55 * flare})`;
+        ctx.fillRect(x + g, y + g, tile - g * 2, tile - g * 2);
+        ctx.strokeStyle = `rgba(255,120,90,${0.5 * flare})`;
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.moveTo(x + 6, y + 6); ctx.lineTo(x + tile - 6, y + tile - 6);
+        ctx.moveTo(x + tile - 6, y + 6); ctx.lineTo(x + 6, y + tile - 6);
+        ctx.stroke();
+      } else {
+        ctx.fillStyle = "#12161c";
+        ctx.fillRect(x + g, y + g, tile - g * 2, tile - g * 2);
+        ctx.fillStyle = "rgba(90,110,140,0.05)";
+        ctx.fillRect(x + g, y + g, tile - g * 2, (tile - g * 2) * 0.35);
+      }
+    }
+    // vignette
+    const v = ctx.createRadialGradient(innerWidth/2, innerHeight/2, innerHeight*0.3, innerWidth/2, innerHeight/2, innerHeight*0.85);
+    v.addColorStop(0, "rgba(0,0,0,0)"); v.addColorStop(1, "rgba(0,0,0,0.55)");
+    ctx.fillStyle = v; ctx.fillRect(0, 0, innerWidth, innerHeight);
+
+    // orbs
+    for (const o of orbs) {
+      const fallY = o.y - o.drop * o.drop * innerHeight * 0.6;
+      ctx.fillStyle = `rgba(255,217,119,${0.12 * (1 - o.drop)})`;
+      ctx.beginPath(); ctx.ellipse(o.x, o.y, tile * 0.3, tile * 0.12, 0, 0, 7); ctx.fill();
+      const bob = o.drop === 0 ? Math.sin(o.age * 4) * 3 : 0;
+      const rr = tile * 0.16;
+      const glow = ctx.createRadialGradient(o.x, fallY + bob, 1, o.x, fallY + bob, rr * 3);
+      glow.addColorStop(0, "rgba(255,217,119,0.9)");
+      glow.addColorStop(1, "rgba(255,217,119,0)");
+      ctx.fillStyle = glow;
+      ctx.beginPath(); ctx.arc(o.x, fallY + bob, rr * 3, 0, 7); ctx.fill();
+      ctx.fillStyle = "#ffe9ad";
+      ctx.beginPath(); ctx.arc(o.x, fallY + bob, rr, 0, 7); ctx.fill();
+    }
+
+    // athletes
+    for (const a of athletes) {
+      const u = tile / 48;
+      const hurtNow = a.hurt > 0;
+      const jx = hurtNow && !reducedMotion ? (Math.random()-0.5)*4 : 0;
+      const jy = hurtNow && !reducedMotion ? (Math.random()-0.5)*4 : 0;
+      // jump arc: 0 on the ground, 1 at the top of the hop
+      const air = a.jump > 0 ? Math.sin(Math.PI * (1 - a.jump / JUMP_DUR)) : 0;
+      ctx.save();
+      ctx.translate(a.x + jx, a.y + jy);
+      if (!a.alive) { ctx.globalAlpha = 1 - a.collapse * 0.6; ctx.rotate(a.collapse * 1.6); ctx.scale(1, 1 - a.collapse * 0.35); }
+      // pain aura
+      if (hurtNow && a.alive) {
+        const auraPulse = 0.5 + 0.5 * Math.sin(performance.now() / 45);
+        ctx.fillStyle = `rgba(255,49,41,${0.25 * auraPulse})`;
+        ctx.beginPath(); ctx.arc(0, 0, 20 * u + 6 * u * auraPulse, 0, 7); ctx.fill();
+      }
+      // shadow stays on the ground and shrinks while airborne
+      ctx.fillStyle = `rgba(0,0,0,${0.5 - 0.25 * air})`;
+      ctx.beginPath(); ctx.ellipse(2 * u, 4 * u, 15 * u * (1 - 0.35 * air), 10 * u * (1 - 0.35 * air), 0, 0, 7); ctx.fill();
+      // the body lifts up-screen and grows toward the camera
+      ctx.translate(0, -air * 16 * u);
+      ctx.scale(1 + 0.3 * air, 1 + 0.3 * air);
+      ctx.rotate(a.face);
+      const flashOn = hurtNow && Math.floor(performance.now() / 60) % 2 === 0;
+      // shoulders / jersey
+      ctx.fillStyle = flashOn ? "#ffffff" : (hurtNow ? "#ff5146" : a.color);
+      ctx.beginPath(); ctx.ellipse(0, 0, 11 * u, 14 * u, 0, 0, 7); ctx.fill();
+      ctx.strokeStyle = flashOn ? "rgba(255,49,41,0.9)" : "rgba(0,0,0,0.45)";
+      ctx.lineWidth = 2 * u; ctx.stroke();
+      // arms
+      const pump = Math.sin(performance.now() / 70) * (Math.hypot(a.vx, a.vy) > 1 ? 6 * u : 0);
+      ctx.fillStyle = flashOn ? "#ffd6d0" : a.skin;
+      ctx.beginPath(); ctx.arc(6 * u + pump, -13 * u, 4 * u, 0, 7); ctx.fill();
+      ctx.beginPath(); ctx.arc(6 * u - pump, 13 * u, 4 * u, 0, 7); ctx.fill();
+      // head
+      ctx.fillStyle = flashOn ? "#ffd6d0" : a.skin;
+      ctx.beginPath(); ctx.arc(2 * u, 0, 7.5 * u, 0, 7); ctx.fill();
+      ctx.strokeStyle = "rgba(0,0,0,0.35)"; ctx.lineWidth = 1.5 * u; ctx.stroke();
+      // headband
+      ctx.strokeStyle = flashOn ? "#ff5146" : a.color; ctx.lineWidth = 3 * u;
+      ctx.beginPath(); ctx.arc(2 * u, 0, 7.5 * u, 2.2, 4.1); ctx.stroke();
+      ctx.restore();
+      // name tag
+      ctx.font = `600 ${Math.max(9, tile * 0.16)}px "IBM Plex Mono", monospace`;
+      ctx.textAlign = "center";
+      ctx.fillStyle = a.alive ? "rgba(233,229,218,0.85)" : "rgba(233,229,218,0.3)";
+      ctx.fillText(a.name, a.x, a.y - tile * 0.45);
+    }
+
+    // particles: damage numbers & rings
+    for (const p of particles) {
+      const u = p.age / p.life;
+      if (p.kind === "dmg") {
+        ctx.font = `600 ${Math.max(11, tile * 0.22)}px "IBM Plex Mono", monospace`;
+        ctx.textAlign = "center";
+        ctx.fillStyle = p.good ? `rgba(255,217,119,${1 - u})` : `rgba(255,80,60,${1 - u})`;
+        ctx.fillText(p.text, p.x, p.y - u * tile * 0.7);
+      } else if (p.kind === "ring") {
+        ctx.strokeStyle = `rgba(${p.color},${(1 - u) * 0.8})`;
+        ctx.lineWidth = 2.5 * (1 - u) + 0.5;
+        ctx.beginPath(); ctx.arc(p.x, p.y, tile * (0.2 + u * 0.75), 0, 7); ctx.stroke();
+      }
+    }
+    ctx.restore();
+
+    // pain vignette over everything (screen edges bleed red while burning)
+    if (painLevel > 0.02) {
+      const throb = 0.8 + 0.2 * Math.sin(performance.now() / 110);
+      const pv = ctx.createRadialGradient(innerWidth/2, innerHeight/2, innerHeight*0.32,
+                                          innerWidth/2, innerHeight/2, innerHeight*0.75);
+      pv.addColorStop(0, "rgba(255,30,20,0)");
+      pv.addColorStop(1, `rgba(255,30,20,${0.5 * painLevel * throb})`);
+      ctx.fillStyle = pv;
+      ctx.fillRect(0, 0, innerWidth, innerHeight);
+    }
+  }
+
+  // ---- Loop ----
+  function frame(now) {
+    const dt = Math.min(0.05, (now - last) / 1000);
+    last = now;
+    if (running && !paused) update(dt);
+    draw();
+    requestAnimationFrame(frame);
+  }
+
+  document.getElementById("startBtn").addEventListener("click", () => {
+    reset();
+    overlay.classList.add("hidden");
+    document.getElementById("pause").classList.add("hidden");
+    paused = false;
+    running = true;
+  });
+
+  reset();
+  requestAnimationFrame(frame);
+})();
+</script>
