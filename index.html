@@ -64,14 +64,16 @@
   }
   #objPill.weak { color: var(--amber); border-color: rgba(255,201,61,.5); }
   #objPill.hidden { display: none; }
-  #objBtn {
+  #objBtn, #snapBtn {
     position: fixed; right: 20px; top: calc(50% + 56px); z-index: 3;
     width: 44px; height: 44px; border-radius: 50%;
     background: rgba(10,12,16,.7); color: var(--bone);
     border: 1px solid rgba(233,229,218,.3); font-size: 17px;
     display: none; touch-action: none;
   }
-  body.ar #objBtn { display: block; }
+  #snapBtn { top: calc(50% + 112px); }
+  #snapBtn.on { border-color: var(--amber); box-shadow: 0 0 12px rgba(255,201,61,.4); }
+  body.ar #objBtn, body.ar #snapBtn { display: block; }
   /* ---- Touch controls ---- */
   #stick {
     position: fixed; left: 22px; bottom: 26px; z-index: 3;
@@ -223,6 +225,7 @@
 <div id="anchor" class="hidden"></div>
 <div id="objPill" class="hidden"></div>
 <button id="objBtn">🎯</button>
+<button id="snapBtn" title="toggle chase / snap">🏃</button>
 
 <div id="stick"><div id="knob"></div></div>
 <button id="jumpBtn">JUMP</button>
@@ -747,6 +750,9 @@
   // =====================================================================
   const OT = 10;                 // template half-size -> 21x21 patch
   const OSEARCH = 14;            // search radius around the predicted spot
+  let objSnap = false;           // false: athlete chases the object; true: the
+                                 // object's position IS the athlete's (ground
+                                 // truth — the projector/real-players setup)
   let objState = "off", objPos = null, objPrevPos = null, objMiss = 0, pendingPick = null;
   let objTpl = null, objTpl0 = null, objTplMean = 0, objTplNorm = 1, objTpl0Mean = 0, objTpl0Norm = 1;
   const objPill = document.getElementById("objPill");
@@ -858,14 +864,20 @@
     objPill.classList.remove("hidden");
     objPill.textContent =
       objState === "picking" ? "tap the object you want to control with" :
-      objState === "locked" ? "🎯 object locked — your athlete follows it" :
+      objState === "locked" ? (objSnap ? "🧲 snapped — the object IS your position" : "🎯 locked — your athlete chases it") :
       "🎯 object lost — show it to the camera or re-tap";
     objPill.classList.toggle("weak", objState !== "locked");
+    const sb = document.getElementById("snapBtn");
+    if (sb) { sb.textContent = objSnap ? "🧲" : "🏃"; sb.classList.toggle("on", objSnap); }
   }
   document.getElementById("objBtn").addEventListener("click", () => {
     if (!arMode) return;
     if (objState === "off") { objState = "picking"; }
     else resetObject();
+    updateObjUI();
+  });
+  document.getElementById("snapBtn").addEventListener("click", () => {
+    objSnap = !objSnap;
     updateObjUI();
   });
 
@@ -1342,6 +1354,20 @@
     let dx = 0, dy = 0, msc = 1;
     if (!a.ai) {
       const ot = arMode ? objArenaTarget() : null;
+      if (ot && objSnap) {
+        // GROUND TRUTH mode: the tracked object's position IS the athlete's.
+        // Light smoothing kills tracker jitter; velocity is derived from the
+        // motion so facing and run animation still work.
+        const nx = a.x + (ot.x - a.x) * Math.min(1, dt * 14);
+        const ny = a.y + (ot.y - a.y) * Math.min(1, dt * 14);
+        a.vx = (nx - a.x) / Math.max(dt, 1e-4);
+        a.vy = (ny - a.y) / Math.max(dt, 1e-4);
+        if (Math.hypot(a.vx, a.vy) > tile * 0.5) a.face = Math.atan2(a.vy, a.vx);
+        a.x = nx; a.y = ny;
+        a.lunge = 0;
+        a.jump = Math.max(0, a.jump - dt);
+        return;
+      }
       if (ot) {
         // chase the tracked object: speed proportional to distance, so the
         // athlete settles on the doll's spot instead of orbiting it
@@ -1423,6 +1449,9 @@
 
   function collideAndClamp() {
     const RAD = tile * 0.27;
+    // a ground-truth-controlled player is immovable: virtual athletes can't
+    // shove a real body — they take the full bounce themselves
+    const anchored = a => !a.ai && objSnap && objState === "locked" && arMode;
     const live = athletes.filter(a => a.alive && a.jump <= 0); // airborne athletes sail over bodies
     for (let i = 0; i < live.length; i++) for (let j = i + 1; j < live.length; j++) {
       const a = live[i], b = live[j];
@@ -1430,12 +1459,16 @@
       let d = Math.hypot(dx, dy);
       if (d < RAD * 2) {
         if (d < 0.01) { dx = 1; dy = 0; d = 1; }
-        const push = (RAD * 2 - d) / 2;
-        a.x -= (dx / d) * push; a.y -= (dy / d) * push;
-        b.x += (dx / d) * push; b.y += (dy / d) * push;
+        const overlap = RAD * 2 - d;
+        const aFix = anchored(a), bFix = anchored(b);
+        const aPush = aFix ? 0 : (bFix ? overlap : overlap / 2);
+        const bPush = bFix ? 0 : (aFix ? overlap : overlap / 2);
+        a.x -= (dx / d) * aPush; a.y -= (dy / d) * aPush;
+        b.x += (dx / d) * bPush; b.y += (dy / d) * bPush;
       }
     }
     for (const a of athletes) {
+      if (anchored(a)) continue; // the real world decides where they stand
       a.x = Math.min(ox + COLS * tile - 14, Math.max(ox + 14, a.x));
       a.y = Math.min(oy + ROWS * tile - 14, Math.max(oy + 14, a.y));
     }
