@@ -23,7 +23,9 @@ A top-down tile-dodging arena game in a single HTML file. Four athletes, one pro
 
 ## AR mode
 
-On a phone, tap **AR Mode 📷**: point the camera at your floor, drag the four corners to fit the room, and the arena renders perspective-projected onto the real floor over the camera feed.
+On a phone, tap **AR Mode 📷**: point the camera at your floor, drag the four corners to fit the room, and the arena renders perspective-projected onto the real floor over the camera feed. Keyframe-anchored visual tracking keeps the grid glued to the floor as the camera moves.
+
+Tap **🎯** and then tap any physical object in view (a doll, a toy) — the tracker locks onto it and your athlete chases wherever it stands on the real floor. Move the object, dodge the fire.
 
 ## Tech
 

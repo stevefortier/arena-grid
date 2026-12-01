@@ -55,6 +55,23 @@
   }
   #anchor.weak { color: var(--amber); border-color: rgba(255,201,61,.5); }
   #anchor.hidden { display: none; }
+  #objPill {
+    position: fixed; top: 88px; left: 50%; transform: translateX(-50%); z-index: 3;
+    font-size: 10px; letter-spacing: 2px; text-transform: uppercase;
+    color: #9fe8a8; background: rgba(10,12,16,.72);
+    border: 1px solid rgba(127,217,138,.4); border-radius: 999px;
+    padding: 4px 14px; pointer-events: none; white-space: nowrap;
+  }
+  #objPill.weak { color: var(--amber); border-color: rgba(255,201,61,.5); }
+  #objPill.hidden { display: none; }
+  #objBtn {
+    position: fixed; right: 20px; top: calc(50% + 56px); z-index: 3;
+    width: 44px; height: 44px; border-radius: 50%;
+    background: rgba(10,12,16,.7); color: var(--bone);
+    border: 1px solid rgba(233,229,218,.3); font-size: 17px;
+    display: none; touch-action: none;
+  }
+  body.ar #objBtn { display: block; }
   /* ---- Touch controls ---- */
   #stick {
     position: fixed; left: 22px; bottom: 26px; z-index: 3;
@@ -204,6 +221,8 @@
 </div>
 
 <div id="anchor" class="hidden"></div>
+<div id="objPill" class="hidden"></div>
+<button id="objBtn">🎯</button>
 
 <div id="stick"><div id="knob"></div></div>
 <button id="jumpBtn">JUMP</button>
@@ -383,6 +402,12 @@
   // drag the quad corners during calibration (touch or mouse)
   let dragIdx = -1;
   canvas.addEventListener("pointerdown", e => {
+    // picking a physical object to control with takes precedence
+    if (arMode && objState === "picking") {
+      const Mi = m3inv(procToScreenMat());
+      if (Mi) { pendingPick = m3pt(Mi, e.clientX, e.clientY); }
+      return;
+    }
     if (!arCalibrating || !corners) return;
     let bi = -1, bd = 1e9;
     corners.forEach((p, i) => {
@@ -671,9 +696,11 @@
       curPyr = allocPyr();
       grabInto(curPyr);
       makeKeyframe(curPyr);
+      objTrack(curPyr);
       return;
     }
     grabInto(curPyr);
+    objTrack(curPyr);
     if (!keyFeats.length) { makeKeyframe(curPyr); return; }
     // match the ORIGINAL keyframe features against the current frame;
     // each feature's last-seen position only seeds the search
@@ -708,7 +735,139 @@
   function resetTracking() {
     procCanvas = null; keyPyr = null; curPyr = null; keyFeats = [];
     keyCorners = null; Ts = null; trackState = "off"; procFrame = 0; failCount = 0;
+    resetObject();
   }
+
+  // =====================================================================
+  //  OBJECT CONTROLLER — track a physical object (a doll, a toy) in the
+  //  camera and have YOUR athlete chase wherever it stands on the floor.
+  //  Zero-mean NCC template matching around a motion-predicted window;
+  //  the template adapts slowly, validated against the original to
+  //  prevent drift. Independent of the floor tracker by design.
+  // =====================================================================
+  const OT = 10;                 // template half-size -> 21x21 patch
+  const OSEARCH = 14;            // search radius around the predicted spot
+  let objState = "off", objPos = null, objPrevPos = null, objMiss = 0, pendingPick = null;
+  let objTpl = null, objTpl0 = null, objTplMean = 0, objTplNorm = 1, objTpl0Mean = 0, objTpl0Norm = 1;
+  const objPill = document.getElementById("objPill");
+
+  function resetObject() {
+    objState = "off"; objPos = null; objPrevPos = null; objMiss = 0;
+    pendingPick = null; objTpl = null; objTpl0 = null;
+    updateObjUI();
+  }
+  function samplePatch(img, cx, cy, out) {
+    let k = 0;
+    for (let j = -OT; j <= OT; j++) for (let i = -OT; i <= OT; i++)
+      out[k++] = bilin(img, cx + i, cy + j);
+  }
+  function patchStats(p) {
+    let m = 0;
+    for (let k = 0; k < p.length; k++) m += p[k];
+    m /= p.length;
+    let s = 0;
+    for (let k = 0; k < p.length; k++) { const d = p[k] - m; s += d * d; }
+    return { mean: m, norm: Math.sqrt(s) || 1 };
+  }
+  const objBuf = new Float32Array((2*OT+1) * (2*OT+1));
+  function nccAt(img, cx, cy, tpl, tplMean, tplNorm) {
+    samplePatch(img, cx, cy, objBuf);
+    let m = 0;
+    for (let k = 0; k < objBuf.length; k++) m += objBuf[k];
+    m /= objBuf.length;
+    let dot = 0, ss = 0;
+    for (let k = 0; k < objBuf.length; k++) {
+      const d = objBuf[k] - m;
+      dot += d * (tpl[k] - tplMean);
+      ss += d * d;
+    }
+    return dot / ((Math.sqrt(ss) || 1) * tplNorm);
+  }
+  function objTrack(cur) {
+    const img = cur[0];
+    if (pendingPick) {
+      const x = Math.min(img.w - OT - 3, Math.max(OT + 2, pendingPick.x));
+      const y = Math.min(img.h - OT - 3, Math.max(OT + 2, pendingPick.y));
+      objTpl = new Float32Array(objBuf.length);
+      objTpl0 = new Float32Array(objBuf.length);
+      samplePatch(img, x, y, objTpl);
+      objTpl0.set(objTpl);
+      let st = patchStats(objTpl);
+      objTplMean = objTpl0Mean = st.mean; objTplNorm = objTpl0Norm = st.norm;
+      objPos = { x, y }; objPrevPos = { x, y };
+      objState = "locked"; objMiss = 0; pendingPick = null;
+      updateObjUI();
+      return;
+    }
+    if (!objTpl || (objState !== "locked" && objState !== "lost")) return;
+    // motion-predicted search center
+    const pvx = objPos.x - objPrevPos.x, pvy = objPos.y - objPrevPos.y;
+    const pcx = Math.min(img.w - OT - 3, Math.max(OT + 2, objPos.x + pvx * 0.8));
+    const pcy = Math.min(img.h - OT - 3, Math.max(OT + 2, objPos.y + pvy * 0.8));
+    let bx = 0, by = 0, best = -2;
+    const R = objState === "lost" ? OSEARCH * 2 : OSEARCH; // widen when lost
+    for (let dy = -R; dy <= R; dy += 2) for (let dx = -R; dx <= R; dx += 2) {
+      const cx = pcx + dx, cy = pcy + dy;
+      if (cx < OT + 2 || cy < OT + 2 || cx > img.w - OT - 3 || cy > img.h - OT - 3) continue;
+      const s = nccAt(img, cx, cy, objTpl, objTplMean, objTplNorm);
+      if (s > best) { best = s; bx = cx; by = cy; }
+    }
+    // refine at step 1 around the coarse winner
+    for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+      const cx = bx + dx, cy = by + dy;
+      if (cx < OT + 2 || cy < OT + 2 || cx > img.w - OT - 3 || cy > img.h - OT - 3) continue;
+      const s = nccAt(img, cx, cy, objTpl, objTplMean, objTplNorm);
+      if (s > best) { best = s; bx = cx; by = cy; }
+    }
+    if (best > 0.55) {
+      // anti-drift: the adapted template must still resemble the original
+      const orig = nccAt(img, bx, by, objTpl0, objTpl0Mean, objTpl0Norm);
+      if (orig > 0.25) {
+        objPrevPos = objPos; objPos = { x: bx, y: by };
+        objMiss = 0; objState = "locked";
+        if (best > 0.82) { // slow adaptation to pose/lighting changes
+          samplePatch(img, bx, by, objBuf);
+          for (let k = 0; k < objTpl.length; k++) objTpl[k] = objTpl[k] * 0.85 + objBuf[k] * 0.15;
+          const st = patchStats(objTpl);
+          objTplMean = st.mean; objTplNorm = st.norm;
+        }
+        updateObjUI();
+        return;
+      }
+    }
+    objMiss++;
+    if (objMiss > 15 && objState !== "lost") { objState = "lost"; updateObjUI(); }
+  }
+  // doll's screen position -> arena coordinates (through the floor mapping)
+  function objArenaTarget() {
+    if (objState !== "locked" || !objPos || !Hm) return null;
+    const s = m3pt(procToScreenMat(), objPos.x, objPos.y);
+    const Hi = m3inv([Hm[0], Hm[1], Hm[2], Hm[3], Hm[4], Hm[5], Hm[6], Hm[7], 1]);
+    if (!Hi) return null;
+    const uv = m3pt(Hi, s.x, s.y);
+    return {
+      x: ox + Math.min(1.05, Math.max(-0.05, uv.x)) * COLS * tile,
+      y: oy + Math.min(1.05, Math.max(-0.05, uv.y)) * ROWS * tile,
+    };
+  }
+  function updateObjUI() {
+    const btn = document.getElementById("objBtn");
+    if (btn) btn.textContent = objState === "off" ? "🎯" : "✕";
+    if (!objPill) return;
+    if (objState === "off" || !arMode) { objPill.classList.add("hidden"); return; }
+    objPill.classList.remove("hidden");
+    objPill.textContent =
+      objState === "picking" ? "tap the object you want to control with" :
+      objState === "locked" ? "🎯 object locked — your athlete follows it" :
+      "🎯 object lost — show it to the camera or re-tap";
+    objPill.classList.toggle("weak", objState !== "locked");
+  }
+  document.getElementById("objBtn").addEventListener("click", () => {
+    if (!arMode) return;
+    if (objState === "off") { objState = "picking"; }
+    else resetObject();
+    updateObjUI();
+  });
 
   // =====================================================================
   //  Touch controls — virtual joystick + jump + pause
@@ -1180,9 +1339,19 @@
   // ---- Athlete brains & physics ----
   function steer(a, dt) {
     const SPEED = tile * 4.2;
-    let dx = 0, dy = 0;
+    let dx = 0, dy = 0, msc = 1;
     if (!a.ai) {
-      if (joy.on) { dx = joy.x; dy = joy.y; }
+      const ot = arMode ? objArenaTarget() : null;
+      if (ot) {
+        // chase the tracked object: speed proportional to distance, so the
+        // athlete settles on the doll's spot instead of orbiting it
+        const d = Math.hypot(ot.x - a.x, ot.y - a.y);
+        if (d > tile * 0.12) {
+          dx = (ot.x - a.x) / d; dy = (ot.y - a.y) / d;
+          msc = Math.min(2, Math.max(0.3, d / (tile * 0.9)));
+        }
+      }
+      else if (joy.on) { dx = joy.x; dy = joy.y; }
       else {
         if (keys["w"] || keys["arrowup"]) dy -= 1;
         if (keys["s"] || keys["arrowdown"]) dy += 1;
@@ -1240,8 +1409,8 @@
     if (a.jump > 0) boost = Math.max(boost, 1.35); // a hop carries you forward
     a.lunge = Math.max(0, a.lunge - dt);
     a.jump = Math.max(0, a.jump - dt);
-    a.vx = (dx / mag) * SPEED * boost;
-    a.vy = (dy / mag) * SPEED * boost;
+    a.vx = (dx / mag) * SPEED * boost * msc;
+    a.vy = (dy / mag) * SPEED * boost * msc;
     if (dx || dy) a.face = Math.atan2(dy, dx);
     // AI: hop deliberately when the next stride lands in fire (if jumps help here)
     if (a.ai && a.jump <= 0 && (a.vx || a.vy) && !(curPat && curPat.noJump)) {
@@ -1422,6 +1591,22 @@
       const v = ctx.createRadialGradient(innerWidth/2, innerHeight/2, innerHeight*0.3, innerWidth/2, innerHeight/2, innerHeight*0.85);
       v.addColorStop(0, "rgba(0,0,0,0)"); v.addColorStop(1, "rgba(0,0,0,0.55)");
       ctx.fillStyle = v; ctx.fillRect(0, 0, innerWidth, innerHeight);
+    }
+
+    // tracked-object reticle
+    if (arMode && objPos && objState !== "off") {
+      const sp = m3pt(procToScreenMat(), objPos.x, objPos.y);
+      const col = objState === "locked" ? "255,201,61" : "255,49,41";
+      const pul = 0.7 + 0.3 * Math.sin(performance.now() / 150);
+      ctx.strokeStyle = `rgba(${col},${pul})`;
+      ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.arc(sp.x, sp.y, 20, 0, 7); ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(sp.x - 28, sp.y); ctx.lineTo(sp.x - 12, sp.y);
+      ctx.moveTo(sp.x + 12, sp.y); ctx.lineTo(sp.x + 28, sp.y);
+      ctx.moveTo(sp.x, sp.y - 28); ctx.lineTo(sp.x, sp.y - 12);
+      ctx.moveTo(sp.x, sp.y + 12); ctx.lineTo(sp.x, sp.y + 28);
+      ctx.stroke();
     }
 
     // AR calibration: show the quad + handles over the live grid preview
