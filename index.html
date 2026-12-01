@@ -46,6 +46,15 @@
   }
   #arStart { background: var(--amber); color: var(--ground); box-shadow: 0 0 22px rgba(255,201,61,.35); }
   #arCancel { background: rgba(10,12,16,.8); color: var(--dim); border: 1px solid rgba(233,229,218,.25) !important; }
+  #anchor {
+    position: fixed; top: 58px; left: 50%; transform: translateX(-50%); z-index: 3;
+    font-size: 10px; letter-spacing: 2px; text-transform: uppercase;
+    color: #9fe8a8; background: rgba(10,12,16,.72);
+    border: 1px solid rgba(127,217,138,.4); border-radius: 999px;
+    padding: 4px 14px; pointer-events: none; white-space: nowrap;
+  }
+  #anchor.weak { color: var(--amber); border-color: rgba(255,201,61,.5); }
+  #anchor.hidden { display: none; }
   /* ---- Touch controls ---- */
   #stick {
     position: fixed; left: 22px; bottom: 26px; z-index: 3;
@@ -193,6 +202,8 @@
     <button id="arCancel">Cancel</button>
   </div>
 </div>
+
+<div id="anchor" class="hidden"></div>
 
 <div id="stick"><div id="knob"></div></div>
 <button id="jumpBtn">JUMP</button>
@@ -346,6 +357,8 @@
     document.body.classList.add("ar");
     arMode = true; arCalibrating = true;
     corners = defaultCorners(); computeH();
+    resetTracking();
+    document.getElementById("anchor").classList.remove("hidden");
     overlay.classList.add("hidden");
     arBar.classList.remove("hidden");
   }
@@ -354,6 +367,8 @@
     cam.srcObject = null;
     document.body.classList.remove("ar");
     arMode = false; arCalibrating = false; Hm = null;
+    resetTracking();
+    document.getElementById("anchor").classList.add("hidden");
   }
   document.getElementById("arBtn").addEventListener("click", startAR);
   document.getElementById("arCancel").addEventListener("click", () => {
@@ -384,7 +399,242 @@
     };
     computeH();
   });
-  addEventListener("pointerup", () => dragIdx = -1);
+  addEventListener("pointerup", () => {
+    if (dragIdx >= 0 && arMode) resetTracking(); // fresh features after a manual adjust
+    dragIdx = -1;
+  });
+
+  // =====================================================================
+  //  VISUAL ANCHOR TRACKING — keeps the arena glued to the real floor.
+  //  Pipeline (pure JS, runs on a 192px grayscale copy of the feed):
+  //    1. Shi-Tomasi corners on the floor region become track points
+  //    2. pyramidal Lucas-Kanade optical flow follows them each frame
+  //    3. a homography fitted to the surviving matches (with outlier
+  //       pruning) transforms the 4 anchor corners, so the projection
+  //       moves exactly as the camera does.
+  // =====================================================================
+  const PW = 192;
+  let PH = 0, procCanvas = null, procCtx = null;
+  let prevPyr = null, curPyr = null, feats = [], procFrame = 0, trackState = "off";
+  const lkIv = new Float32Array(81), lkIx = new Float32Array(81), lkIy = new Float32Array(81);
+  const anchorPill = document.getElementById("anchor");
+
+  // -- tiny mat3 toolkit (row-major [a b c, d e f, g h i]) --
+  const m3mul = (A, B) => [
+    A[0]*B[0]+A[1]*B[3]+A[2]*B[6], A[0]*B[1]+A[1]*B[4]+A[2]*B[7], A[0]*B[2]+A[1]*B[5]+A[2]*B[8],
+    A[3]*B[0]+A[4]*B[3]+A[5]*B[6], A[3]*B[1]+A[4]*B[4]+A[5]*B[7], A[3]*B[2]+A[4]*B[5]+A[5]*B[8],
+    A[6]*B[0]+A[7]*B[3]+A[8]*B[6], A[6]*B[1]+A[7]*B[4]+A[8]*B[7], A[6]*B[2]+A[7]*B[5]+A[8]*B[8],
+  ];
+  function m3inv(m) {
+    const [a,b,c,d,e,f,g,h,i] = m;
+    const A = e*i-f*h, B = c*h-b*i, C = b*f-c*e;
+    const det = a*A + d*B + g*C;
+    if (Math.abs(det) < 1e-12) return null;
+    const s = 1/det;
+    return [A*s, B*s, C*s, (f*g-d*i)*s, (a*i-c*g)*s, (c*d-a*f)*s, (d*h-e*g)*s, (b*g-a*h)*s, (a*e-b*d)*s];
+  }
+  const m3pt = (m, x, y) => {
+    const w = m[6]*x + m[7]*y + m[8];
+    return { x: (m[0]*x + m[1]*y + m[2])/w, y: (m[3]*x + m[4]*y + m[5])/w };
+  };
+  function procToScreenMat() {
+    const vw = cam.videoWidth, vh = cam.videoHeight;
+    const s = Math.max(innerWidth / vw, innerHeight / vh);
+    const a = s * (vw / PW);
+    return [a, 0, (innerWidth - vw*s)/2, 0, a, (innerHeight - vh*s)/2, 0, 0, 1];
+  }
+
+  function allocPyr() {
+    const lv = [];
+    let w = PW, h = PH;
+    for (let L = 0; L < 3; L++) {
+      lv.push({ w, h, data: new Float32Array(w*h) });
+      w = w >> 1; h = h >> 1;
+    }
+    return lv;
+  }
+  function grabInto(pyr) {
+    procCtx.drawImage(cam, 0, 0, PW, PH);
+    const px = procCtx.getImageData(0, 0, PW, PH).data;
+    const d0 = pyr[0].data;
+    for (let i = 0, j = 0; i < d0.length; i++, j += 4) d0[i] = (px[j] + 2*px[j+1] + px[j+2]) * 0.25;
+    for (let L = 1; L < 3; L++) {
+      const s = pyr[L-1], d = pyr[L];
+      for (let y = 0; y < d.h; y++) for (let x = 0; x < d.w; x++) {
+        const i = (y*2)*s.w + x*2;
+        d.data[y*d.w + x] = (s.data[i] + s.data[i+1] + s.data[i+s.w] + s.data[i+s.w+1]) * 0.25;
+      }
+    }
+  }
+  function bilin(img, x, y) {
+    const x0 = x | 0, y0 = y | 0, fx = x - x0, fy = y - y0, i = y0*img.w + x0, d = img.data;
+    return d[i]*(1-fx)*(1-fy) + d[i+1]*fx*(1-fy) + d[i+img.w]*(1-fx)*fy + d[i+img.w+1]*fx*fy;
+  }
+
+  function lkTrack(P, C, x, y) {
+    const HW = 4; // 9x9 window
+    let gx = 0, gy = 0;
+    for (let L = 2; L >= 0; L--) {
+      const pl = P[L], cl = C[L];
+      const px = x / (1 << L), py = y / (1 << L);
+      if (px < HW+1 || py < HW+1 || px > pl.w-HW-2 || py > pl.h-HW-2) return null;
+      let Sxx = 0, Sxy = 0, Syy = 0, idx = 0;
+      for (let j = -HW; j <= HW; j++) for (let i = -HW; i <= HW; i++) {
+        const sx = px+i, sy = py+j;
+        const v = bilin(pl, sx, sy);
+        const ix = (bilin(pl, sx+1, sy) - bilin(pl, sx-1, sy)) * 0.5;
+        const iy = (bilin(pl, sx, sy+1) - bilin(pl, sx, sy-1)) * 0.5;
+        lkIv[idx] = v; lkIx[idx] = ix; lkIy[idx] = iy; idx++;
+        Sxx += ix*ix; Sxy += ix*iy; Syy += iy*iy;
+      }
+      const det = Sxx*Syy - Sxy*Sxy;
+      if (det < 1e-4) return null;
+      let dx = 0, dy = 0;
+      for (let it = 0; it < 8; it++) {
+        const cx0 = px+gx+dx, cy0 = py+gy+dy;
+        if (cx0 < HW+1 || cy0 < HW+1 || cx0 > cl.w-HW-2 || cy0 > cl.h-HW-2) return null;
+        let bx = 0, by = 0; idx = 0;
+        for (let j = -HW; j <= HW; j++) for (let i = -HW; i <= HW; i++) {
+          const dI = lkIv[idx] - bilin(cl, cx0+i, cy0+j);
+          bx += dI*lkIx[idx]; by += dI*lkIy[idx]; idx++;
+        }
+        const ddx = (Syy*bx - Sxy*by)/det, ddy = (Sxx*by - Sxy*bx)/det;
+        dx += ddx; dy += ddy;
+        if (ddx*ddx + ddy*ddy < 0.0009) break;
+      }
+      gx += dx; gy += dy;
+      if (L > 0) { gx *= 2; gy *= 2; }
+    }
+    const nx = x + gx, ny = y + gy;
+    if (gx*gx + gy*gy > 1600) return null; // implausible jump
+    if (nx < 5 || ny < 5 || nx > PW-6 || ny > PH-6) return null;
+    let res = 0;
+    for (let j = -2; j <= 2; j++) for (let i = -2; i <= 2; i++)
+      res += Math.abs(bilin(P[0], x+i, y+j) - bilin(C[0], nx+i, ny+j));
+    if (res / 25 > 24) return null; // appearance changed too much
+    return { x: nx, y: ny };
+  }
+
+  function detectFeatures(pyr) {
+    const img = pyr[0], w = img.w, h = img.h, d = img.data;
+    // search inside the floor quad's bbox, generously expanded
+    const Mi = m3inv(procToScreenMat());
+    let nx = 1e9, ny = 1e9, xx = -1e9, xy = -1e9;
+    for (const p of corners) {
+      const q = m3pt(Mi, p.x, p.y);
+      nx = Math.min(nx, q.x); ny = Math.min(ny, q.y);
+      xx = Math.max(xx, q.x); xy = Math.max(xy, q.y);
+    }
+    const ex = (xx-nx)*0.3, ey = (xy-ny)*0.3;
+    const x0 = Math.max(6, nx-ex) | 0, x1 = Math.min(w-7, xx+ex) | 0;
+    const y0 = Math.max(6, ny-ey) | 0, y1 = Math.min(h-7, xy+ey) | 0;
+    const cand = [];
+    for (let y = y0; y <= y1; y += 2) for (let x = x0; x <= x1; x += 2) {
+      let Sxx = 0, Sxy = 0, Syy = 0;
+      for (let j = -1; j <= 1; j++) for (let i = -1; i <= 1; i++) {
+        const k = (y+j)*w + x+i;
+        const ix = (d[k+1] - d[k-1]) * 0.5, iy = (d[k+w] - d[k-w]) * 0.5;
+        Sxx += ix*ix; Sxy += ix*iy; Syy += iy*iy;
+      }
+      const score = (Sxx+Syy - Math.sqrt((Sxx-Syy)**2 + 4*Sxy*Sxy)) / 2;
+      if (score > 120) cand.push({ x, y, score });
+    }
+    cand.sort((a, b) => b.score - a.score);
+    const out = [];
+    for (const c of cand) { // greedy non-max suppression for spread
+      let ok = true;
+      for (const o of out) if ((o.x-c.x)**2 + (o.y-c.y)**2 < 100) { ok = false; break; }
+      if (ok) { out.push({ x: c.x, y: c.y }); if (out.length >= 44) break; }
+    }
+    return out;
+  }
+
+  function estimateH(pairs) { // prev->cur homography, DLT + outlier pruning
+    let active = pairs;
+    for (let round = 0; round < 3; round++) {
+      if (active.length < 10) return null;
+      const AtA = new Float64Array(64), Atb = new Float64Array(8), row = new Float64Array(8);
+      for (const [x, y, X, Y] of active) {
+        row.set([x, y, 1, 0, 0, 0, -x*X, -y*X]);
+        for (let i = 0; i < 8; i++) { for (let j = 0; j < 8; j++) AtA[i*8+j] += row[i]*row[j]; Atb[i] += row[i]*X; }
+        row.set([0, 0, 0, x, y, 1, -x*Y, -y*Y]);
+        for (let i = 0; i < 8; i++) { for (let j = 0; j < 8; j++) AtA[i*8+j] += row[i]*row[j]; Atb[i] += row[i]*Y; }
+      }
+      const hv = solve8(AtA, Atb);
+      if (!hv) return null;
+      const T = [hv[0], hv[1], hv[2], hv[3], hv[4], hv[5], hv[6], hv[7], 1];
+      const kept = active.filter(([x, y, X, Y]) => {
+        const p = m3pt(T, x, y);
+        return (p.x-X)**2 + (p.y-Y)**2 < 2.5;
+      });
+      if (kept.length === active.length || round === 2) {
+        return kept.length >= 10 ? T : null;
+      }
+      active = kept;
+    }
+    return null;
+  }
+  function solve8(A, b) { // gaussian elimination with partial pivoting
+    const M = new Float64Array(72);
+    for (let i = 0; i < 8; i++) { for (let j = 0; j < 8; j++) M[i*9+j] = A[i*8+j]; M[i*9+8] = b[i]; }
+    for (let c = 0; c < 8; c++) {
+      let piv = c;
+      for (let r2 = c+1; r2 < 8; r2++) if (Math.abs(M[r2*9+c]) > Math.abs(M[piv*9+c])) piv = r2;
+      if (Math.abs(M[piv*9+c]) < 1e-10) return null;
+      if (piv !== c) for (let j = 0; j < 9; j++) { const t = M[c*9+j]; M[c*9+j] = M[piv*9+j]; M[piv*9+j] = t; }
+      for (let r2 = 0; r2 < 8; r2++) {
+        if (r2 === c) continue;
+        const f = M[r2*9+c] / M[c*9+c];
+        for (let j = c; j < 9; j++) M[r2*9+j] -= f * M[c*9+j];
+      }
+    }
+    const out = new Float64Array(8);
+    for (let i = 0; i < 8; i++) out[i] = M[i*9+8] / M[i*9+i];
+    return out;
+  }
+
+  function trackFrame() {
+    if (!cam.videoWidth || dragIdx >= 0 || !corners) return;
+    procFrame++;
+    if (procFrame % 2) return; // ~30 Hz is plenty
+    if (!procCanvas) {
+      PH = Math.max(64, Math.round(PW * cam.videoHeight / cam.videoWidth)) & ~3;
+      procCanvas = document.createElement("canvas");
+      procCanvas.width = PW; procCanvas.height = PH;
+      procCtx = procCanvas.getContext("2d", { willReadFrequently: true });
+      prevPyr = allocPyr(); curPyr = allocPyr();
+      grabInto(prevPyr);
+      feats = detectFeatures(prevPyr);
+      return;
+    }
+    grabInto(curPyr);
+    if (feats.length) {
+      const pairs = [], nf = [];
+      for (const f of feats) {
+        const r = lkTrack(prevPyr, curPyr, f.x, f.y);
+        if (r) { pairs.push([f.x, f.y, r.x, r.y]); nf.push(r); }
+      }
+      const T = pairs.length >= 10 ? estimateH(pairs) : null;
+      if (T) {
+        const M = procToScreenMat(), Ts = m3mul(M, m3mul(T, m3inv(M)));
+        corners = corners.map(p => m3pt(Ts, p.x, p.y));
+        computeH();
+        trackState = "locked";
+      } else {
+        trackState = "lost"; // freeze the quad rather than let it wander
+      }
+      feats = nf;
+    } else trackState = "lost";
+    const t = prevPyr; prevPyr = curPyr; curPyr = t;
+    if (feats.length < 18 || procFrame % 60 === 0) feats = detectFeatures(prevPyr);
+    if (anchorPill) {
+      anchorPill.textContent = trackState === "locked" ? `⚓ anchored · ${feats.length} pts` : "⚠ tracking weak — hold steadier";
+      anchorPill.classList.toggle("weak", trackState !== "locked");
+    }
+  }
+  function resetTracking() {
+    procCanvas = null; prevPyr = null; curPyr = null; feats = []; trackState = "off"; procFrame = 0;
+  }
 
   // =====================================================================
   //  Touch controls — virtual joystick + jump + pause
@@ -1224,6 +1474,7 @@
   function frame(now) {
     const dt = Math.min(0.05, (now - last) / 1000);
     last = now;
+    if (arMode) trackFrame();
     if (running && !paused) update(dt);
     draw();
     requestAnimationFrame(frame);
