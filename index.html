@@ -425,8 +425,8 @@
   const PW = 192;
   let PH = 0, procCanvas = null, procCtx = null;
   let keyPyr = null, curPyr = null, keyFeats = [], keyCorners = null;
-  let Ts = null, failCount = 0, procFrame = 0, trackState = "off";
-  const lkIv = new Float32Array(81), lkIx = new Float32Array(81), lkIy = new Float32Array(81);
+  let Ts = null, lastT = null, failCount = 0, procFrame = 0, trackState = "off";
+  const lkIv = new Float32Array(81), lkIx = new Float32Array(81), lkIy = new Float32Array(81), lkCv = new Float32Array(81);
   const anchorPill = document.getElementById("anchor");
 
   // -- tiny mat3 toolkit (row-major [a b c, d e f, g h i]) --
@@ -481,32 +481,55 @@
     return d[i]*(1-fx)*(1-fy) + d[i+1]*fx*(1-fy) + d[i+img.w]*(1-fx)*fy + d[i+img.w+1]*fx*fy;
   }
 
-  function lkTrack(P, C, x, y, g0x, g0y) {
+  // local inverse-affine of transform T around (x,y): maps current-frame
+  // patch offsets back into keyframe orientation, so a rotated/tilted view
+  // still matches the original template
+  function localInvAffine(T, x, y) {
+    if (!T) return null;
+    const p = m3pt(T, x, y), px1 = m3pt(T, x+1, y), py1 = m3pt(T, x, y+1);
+    const a = px1.x - p.x, c = px1.y - p.y, b = py1.x - p.x, d = py1.y - p.y;
+    const det = a*d - b*c;
+    if (Math.abs(det) < 0.1 || Math.abs(det) > 10) return null; // absurd zoom
+    return [d/det, -b/det, -c/det, a/det];
+  }
+  function lkTrack(P, C, x, y, g0x, g0y, iA) {
     const HW = 4; // 9x9 window
+    const ia = iA ? iA[0] : 1, ib = iA ? iA[1] : 0, ic = iA ? iA[2] : 0, id = iA ? iA[3] : 1;
+    const margin = (HW + 2) * Math.max(Math.abs(ia) + Math.abs(ib), Math.abs(ic) + Math.abs(id), 1);
     let gx = (g0x || 0) / 4, gy = (g0y || 0) / 4; // seed from last known position
     for (let L = 2; L >= 0; L--) {
       const pl = P[L], cl = C[L];
       const px = x / (1 << L), py = y / (1 << L);
-      if (px < HW+1 || py < HW+1 || px > pl.w-HW-2 || py > pl.h-HW-2) return null;
-      let Sxx = 0, Sxy = 0, Syy = 0, idx = 0;
+      if (px < margin || py < margin || px > pl.w - margin - 1 || py > pl.h - margin - 1) return null;
+      // warped template: keyframe patch resampled into the current view's
+      // local orientation — rotation/tilt no longer breaks the match
+      const tmpl = (i, j) => bilin(pl, px + ia*i + ib*j, py + ic*i + id*j);
+      let Sxx = 0, Sxy = 0, Syy = 0, meanT = 0, idx = 0;
       for (let j = -HW; j <= HW; j++) for (let i = -HW; i <= HW; i++) {
-        const sx = px+i, sy = py+j;
-        const v = bilin(pl, sx, sy);
-        const ix = (bilin(pl, sx+1, sy) - bilin(pl, sx-1, sy)) * 0.5;
-        const iy = (bilin(pl, sx, sy+1) - bilin(pl, sx, sy-1)) * 0.5;
+        const v = tmpl(i, j);
+        const ix = (tmpl(i+1, j) - tmpl(i-1, j)) * 0.5;
+        const iy = (tmpl(i, j+1) - tmpl(i, j-1)) * 0.5;
         lkIv[idx] = v; lkIx[idx] = ix; lkIy[idx] = iy; idx++;
-        Sxx += ix*ix; Sxy += ix*iy; Syy += iy*iy;
+        meanT += v; Sxx += ix*ix; Sxy += ix*iy; Syy += iy*iy;
       }
+      meanT /= 81;
       const det = Sxx*Syy - Sxy*Sxy;
       if (det < 1e-4) return null;
       let dx = 0, dy = 0;
       for (let it = 0; it < 8; it++) {
         const cx0 = px+gx+dx, cy0 = py+gy+dy;
-        if (cx0 < HW+1 || cy0 < HW+1 || cx0 > cl.w-HW-2 || cy0 > cl.h-HW-2) return null;
-        let bx = 0, by = 0; idx = 0;
+        if (cx0 < HW+2 || cy0 < HW+2 || cx0 > cl.w-HW-3 || cy0 > cl.h-HW-3) return null;
+        let meanC = 0; idx = 0;
         for (let j = -HW; j <= HW; j++) for (let i = -HW; i <= HW; i++) {
-          const dI = lkIv[idx] - bilin(cl, cx0+i, cy0+j);
-          bx += dI*lkIx[idx]; by += dI*lkIy[idx]; idx++;
+          const v = bilin(cl, cx0+i, cy0+j);
+          lkCv[idx++] = v; meanC += v;
+        }
+        meanC /= 81;
+        const bias = meanC - meanT; // auto-exposure compensation
+        let bx = 0, by = 0;
+        for (let k = 0; k < 81; k++) {
+          const dI = lkIv[k] - (lkCv[k] - bias);
+          bx += dI*lkIx[k]; by += dI*lkIy[k];
         }
         const ddx = (Syy*bx - Sxy*by)/det, ddy = (Sxx*by - Sxy*bx)/det;
         dx += ddx; dy += ddy;
@@ -519,10 +542,19 @@
     const jx = gx - (g0x || 0), jy = gy - (g0y || 0);
     if (jx*jx + jy*jy > 1600) return null; // implausible jump vs last known
     if (nx < 5 || ny < 5 || nx > PW-6 || ny > PH-6) return null;
+    // zero-mean residual check through the same warp
+    let mT = 0, mC = 0;
+    const tv = new Float32Array(25), cv = new Float32Array(25);
+    let k2 = 0;
+    for (let j = -2; j <= 2; j++) for (let i = -2; i <= 2; i++) {
+      tv[k2] = bilin(P[0], x + ia*i + ib*j, y + ic*i + id*j);
+      cv[k2] = bilin(C[0], nx+i, ny+j);
+      mT += tv[k2]; mC += cv[k2]; k2++;
+    }
+    mT /= 25; mC /= 25;
     let res = 0;
-    for (let j = -2; j <= 2; j++) for (let i = -2; i <= 2; i++)
-      res += Math.abs(bilin(P[0], x+i, y+j) - bilin(C[0], nx+i, ny+j));
-    if (res / 25 > 24) return null; // appearance changed too much
+    for (let k = 0; k < 25; k++) res += Math.abs((tv[k]-mT) - (cv[k]-mC));
+    if (res / 25 > 22) return null; // appearance changed too much
     return { x: nx, y: ny };
   }
 
@@ -560,12 +592,22 @@
     return out;
   }
 
-  function estimateH(pairs) { // prev->cur homography, DLT + outlier pruning
+  function estimateH(pairs) { // key->cur homography: normalized DLT + outlier pruning
     let active = pairs;
     for (let round = 0; round < 3; round++) {
       if (active.length < 10) return null;
+      // Hartley normalization — without it the perspective terms (g,h) are
+      // numerically crushed and the fit degenerates to translation/affine
+      const n = active.length;
+      let mx = 0, my = 0, MX = 0, MY = 0;
+      for (const [x, y, X, Y] of active) { mx += x; my += y; MX += X; MY += Y; }
+      mx /= n; my /= n; MX /= n; MY /= n;
+      let s1 = 0, s2 = 0;
+      for (const [x, y, X, Y] of active) { s1 += Math.hypot(x-mx, y-my); s2 += Math.hypot(X-MX, Y-MY); }
+      s1 = Math.SQRT2 * n / (s1 || 1); s2 = Math.SQRT2 * n / (s2 || 1);
       const AtA = new Float64Array(64), Atb = new Float64Array(8), row = new Float64Array(8);
-      for (const [x, y, X, Y] of active) {
+      for (const [x0, y0, X0, Y0] of active) {
+        const x = (x0-mx)*s1, y = (y0-my)*s1, X = (X0-MX)*s2, Y = (Y0-MY)*s2;
         row.set([x, y, 1, 0, 0, 0, -x*X, -y*X]);
         for (let i = 0; i < 8; i++) { for (let j = 0; j < 8; j++) AtA[i*8+j] += row[i]*row[j]; Atb[i] += row[i]*X; }
         row.set([0, 0, 0, x, y, 1, -x*Y, -y*Y]);
@@ -573,14 +615,18 @@
       }
       const hv = solve8(AtA, Atb);
       if (!hv) return null;
-      const T = [hv[0], hv[1], hv[2], hv[3], hv[4], hv[5], hv[6], hv[7], 1];
+      const Hn = [hv[0], hv[1], hv[2], hv[3], hv[4], hv[5], hv[6], hv[7], 1];
+      const N1 = [s1, 0, -mx*s1, 0, s1, -my*s1, 0, 0, 1];
+      const N2i = [1/s2, 0, MX, 0, 1/s2, MY, 0, 0, 1];
+      const T = m3mul(N2i, m3mul(Hn, N1));
+      // progressive threshold: loose first (an outlier-skewed initial fit
+      // must not reject the true inliers), tight by the final round
+      const th = [25, 6, 2.5][round];
       const kept = active.filter(([x, y, X, Y]) => {
         const p = m3pt(T, x, y);
-        return (p.x-X)**2 + (p.y-Y)**2 < 2.5;
+        return (p.x-X)**2 + (p.y-Y)**2 < th;
       });
-      if (kept.length === active.length || round === 2) {
-        return kept.length >= 10 ? T : null;
-      }
+      if (round === 2) return kept.length >= 10 ? T : null;
       active = kept;
     }
     return null;
@@ -610,6 +656,7 @@
     keyFeats = detectFeatures(keyPyr).map(f => ({ kx: f.x, ky: f.y, lx: f.x, ly: f.y }));
     keyCorners = corners.map(p => ({ x: p.x, y: p.y }));
     Ts = [1, 0, 0, 0, 1, 0, 0, 0, 1];
+    lastT = [1, 0, 0, 0, 1, 0, 0, 0, 1];
     failCount = 0;
   }
   function trackFrame() {
@@ -633,11 +680,13 @@
     const pairs = [];
     let live = 0;
     for (const f of keyFeats) {
-      const r = lkTrack(keyPyr, curPyr, f.kx, f.ky, f.lx - f.kx, f.ly - f.ky);
+      const iA = localInvAffine(lastT, f.kx, f.ky);
+      const r = lkTrack(keyPyr, curPyr, f.kx, f.ky, f.lx - f.kx, f.ly - f.ky, iA);
       if (r) { f.lx = r.x; f.ly = r.y; pairs.push([f.kx, f.ky, r.x, r.y]); live++; }
     }
     const T = pairs.length >= 10 ? estimateH(pairs) : null;
     if (T) {
+      lastT = T;
       const Mx = procToScreenMat();
       Ts = m3mul(Mx, m3mul(T, m3inv(Mx)));
       const nc = keyCorners.map(p => m3pt(Ts, p.x, p.y));
