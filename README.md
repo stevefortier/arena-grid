@@ -25,7 +25,9 @@ A top-down tile-dodging arena game in a single HTML file. Four athletes, one pro
 
 On a phone, tap **AR Mode 📷**: point the camera at your floor, drag the four corners to fit the room, and the arena renders perspective-projected onto the real floor over the camera feed. Keyframe-anchored visual tracking keeps the grid glued to the floor as the camera moves.
 
-Tap **🎯** and then tap any physical object in view (a doll, a toy) — the tracker locks onto it and your athlete chases wherever it stands on the real floor. Move the object, dodge the fire. The **🏃/🧲** button toggles chase mode vs snap mode: in snap mode the object's position *is* the athlete's position (ground truth), and virtual athletes can't shove it — the model for a future setup where projectors draw the tiles on a real floor and the participants are actual people.
+Tap **🎯** and then tap any physical object in view (a doll, a toy) — the tracker locks onto it and your athlete chases wherever it stands on the real floor. Move the object, dodge the fire. The **🏃/🧲** button toggles chase mode vs snap mode: in snap mode the object's position *is* the athlete's position (ground truth), and virtual athletes can't shove it.
+
+Tap **🧍** to make a *person* the controller: MoveNet pose estimation (TensorFlow.js, loaded on demand — needs this hosted page, not an embedded copy) tracks their skeleton, and the player position is the midpoint between their two ankles. Point the phone at a friend standing in the arena and let the floor hunt them. This is the model for the end-game setup: projectors drawing the tiles on a real floor, with actual people as the athletes.
 
 ## Tech
 

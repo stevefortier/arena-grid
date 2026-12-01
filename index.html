@@ -64,7 +64,7 @@
   }
   #objPill.weak { color: var(--amber); border-color: rgba(255,201,61,.5); }
   #objPill.hidden { display: none; }
-  #objBtn, #snapBtn {
+  #objBtn, #snapBtn, #humanBtn {
     position: fixed; right: 20px; top: calc(50% + 56px); z-index: 3;
     width: 44px; height: 44px; border-radius: 50%;
     background: rgba(10,12,16,.7); color: var(--bone);
@@ -72,8 +72,9 @@
     display: none; touch-action: none;
   }
   #snapBtn { top: calc(50% + 112px); }
-  #snapBtn.on { border-color: var(--amber); box-shadow: 0 0 12px rgba(255,201,61,.4); }
-  body.ar #objBtn, body.ar #snapBtn { display: block; }
+  #humanBtn { top: calc(50% + 168px); }
+  #snapBtn.on, #humanBtn.on { border-color: var(--amber); box-shadow: 0 0 12px rgba(255,201,61,.4); }
+  body.ar #objBtn, body.ar #snapBtn, body.ar #humanBtn { display: block; }
   /* ---- Touch controls ---- */
   #stick {
     position: fixed; left: 22px; bottom: 26px; z-index: 3;
@@ -226,6 +227,7 @@
 <div id="objPill" class="hidden"></div>
 <button id="objBtn">🎯</button>
 <button id="snapBtn" title="toggle chase / snap">🏃</button>
+<button id="humanBtn" title="track a person">🧍</button>
 
 <div id="stick"><div id="knob"></div></div>
 <button id="jumpBtn">JUMP</button>
@@ -390,6 +392,8 @@
     document.body.classList.remove("ar");
     arMode = false; arCalibrating = false; Hm = null;
     resetTracking();
+    humanMode = false; humanState = "off"; humanPos = null; humanAnkles = null;
+    document.getElementById("humanBtn").classList.remove("on");
     document.getElementById("anchor").classList.add("hidden");
   }
   document.getElementById("arBtn").addEventListener("click", startAR);
@@ -844,13 +848,19 @@
     objMiss++;
     if (objMiss > 15 && objState !== "lost") { objState = "lost"; updateObjUI(); }
   }
-  // doll's screen position -> arena coordinates (through the floor mapping)
+  // controller's screen position -> arena coordinates (through the floor mapping)
   function objArenaTarget() {
-    if (objState !== "locked" || !objPos || !Hm) return null;
-    const s = m3pt(procToScreenMat(), objPos.x, objPos.y);
+    let s = null;
+    if (humanMode) {
+      if (humanState === "locked" && humanPos) s = humanPos;
+    } else if (objState === "locked" && objPos) {
+      s = m3pt(procToScreenMat(), objPos.x, objPos.y);
+    }
+    if (!s || !Hm) return null;
     const Hi = m3inv([Hm[0], Hm[1], Hm[2], Hm[3], Hm[4], Hm[5], Hm[6], Hm[7], 1]);
     if (!Hi) return null;
     const uv = m3pt(Hi, s.x, s.y);
+    if (!isFinite(uv.x) || !isFinite(uv.y)) return null;
     return {
       x: ox + Math.min(1.05, Math.max(-0.05, uv.x)) * COLS * tile,
       y: oy + Math.min(1.05, Math.max(-0.05, uv.y)) * ROWS * tile,
@@ -859,16 +869,27 @@
   function updateObjUI() {
     const btn = document.getElementById("objBtn");
     if (btn) btn.textContent = objState === "off" ? "🎯" : "✕";
+    const sb = document.getElementById("snapBtn");
+    if (sb) { sb.textContent = objSnap ? "🧲" : "🏃"; sb.classList.toggle("on", objSnap); }
     if (!objPill) return;
-    if (objState === "off" || !arMode) { objPill.classList.add("hidden"); return; }
+    if (!arMode) { objPill.classList.add("hidden"); return; }
+    if (humanMode) {
+      objPill.classList.remove("hidden");
+      objPill.textContent =
+        humanState === "loading" ? "loading pose model…" :
+        humanState === "searching" ? "🧍 step into view — looking for a person" :
+        humanState === "locked" ? (objSnap ? "🧍 tracking you — you ARE the athlete" : "🧍 tracking — your athlete follows you") :
+        "🧍 lost sight of you — step back into view";
+      objPill.classList.toggle("weak", humanState !== "locked");
+      return;
+    }
+    if (objState === "off") { objPill.classList.add("hidden"); return; }
     objPill.classList.remove("hidden");
     objPill.textContent =
       objState === "picking" ? "tap the object you want to control with" :
       objState === "locked" ? (objSnap ? "🧲 snapped — the object IS your position" : "🎯 locked — your athlete chases it") :
       "🎯 object lost — show it to the camera or re-tap";
     objPill.classList.toggle("weak", objState !== "locked");
-    const sb = document.getElementById("snapBtn");
-    if (sb) { sb.textContent = objSnap ? "🧲" : "🏃"; sb.classList.toggle("on", objSnap); }
   }
   document.getElementById("objBtn").addEventListener("click", () => {
     if (!arMode) return;
@@ -879,6 +900,101 @@
   document.getElementById("snapBtn").addEventListener("click", () => {
     objSnap = !objSnap;
     updateObjUI();
+  });
+
+  // =====================================================================
+  //  HUMAN CONTROLLER — a person IS the player. MoveNet pose estimation
+  //  (TensorFlow.js, loaded on demand) finds their skeleton each frame;
+  //  the position is the midpoint between the two ankles, mapped through
+  //  the floor homography. Needs network access for the model, so it
+  //  works on the GitHub Pages build (not inside sandboxed embeds).
+  // =====================================================================
+  let humanMode = false, humanState = "off", humanPos = null, humanAnkles = null, humanMiss = 0;
+  let poseDetector = null, poseLoading = null;
+
+  function loadScript(src) {
+    return new Promise((res, rej) => {
+      const s = document.createElement("script");
+      s.src = src; s.onload = res; s.onerror = () => rej(new Error("failed: " + src));
+      document.head.appendChild(s);
+    });
+  }
+  function loadPose() {
+    if (poseDetector) return Promise.resolve();
+    if (poseLoading) return poseLoading;
+    poseLoading = (async () => {
+      await loadScript("https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4/dist/tf.min.js");
+      await loadScript("https://cdn.jsdelivr.net/npm/@tensorflow-models/pose-detection@2/dist/pose-detection.min.js");
+      await tf.ready();
+      poseDetector = await poseDetection.createDetector(
+        poseDetection.SupportedModels.MoveNet,
+        { modelType: poseDetection.movenet.modelType.SINGLEPOSE_LIGHTNING }
+      );
+    })();
+    return poseLoading;
+  }
+  function videoToScreen(x, y) {
+    const vw = cam.videoWidth, vh = cam.videoHeight;
+    const s = Math.max(innerWidth / vw, innerHeight / vh);
+    return { x: x * s + (innerWidth - vw * s) / 2, y: y * s + (innerHeight - vh * s) / 2 };
+  }
+  async function humanLoop() {
+    while (humanMode && arMode && poseDetector) {
+      if (cam.readyState >= 2) {
+        try {
+          const poses = await poseDetector.estimatePoses(cam);
+          const kp = poses[0]?.keypoints;
+          let la = null, ra = null;
+          if (kp) {
+            la = kp.find(k => k.name === "left_ankle") || kp[15];
+            ra = kp.find(k => k.name === "right_ankle") || kp[16];
+          }
+          if (la && ra && la.score > 0.25 && ra.score > 0.25) {
+            const p = videoToScreen((la.x + ra.x) / 2, (la.y + ra.y) / 2);
+            humanAnkles = [videoToScreen(la.x, la.y), videoToScreen(ra.x, ra.y)];
+            humanPos = humanPos
+              ? { x: humanPos.x + (p.x - humanPos.x) * 0.45, y: humanPos.y + (p.y - humanPos.y) * 0.45 }
+              : p;
+            humanMiss = 0;
+            if (humanState !== "locked") { humanState = "locked"; updateObjUI(); }
+          } else {
+            humanMiss++;
+            if (humanMiss > 15 && humanState === "locked") { humanState = "lost"; updateObjUI(); }
+          }
+        } catch (e) { /* transient inference error — keep looping */ }
+      }
+      await new Promise(r => setTimeout(r, 33));
+    }
+  }
+  document.getElementById("humanBtn").addEventListener("click", async () => {
+    if (!arMode) return;
+    const btn = document.getElementById("humanBtn");
+    if (humanMode) {
+      humanMode = false; humanState = "off"; humanPos = null; humanAnkles = null;
+      btn.classList.remove("on");
+      updateObjUI();
+      return;
+    }
+    resetObject();          // the person replaces the doll
+    humanMode = true; humanState = "loading"; objSnap = true; // a body is ground truth
+    btn.classList.add("on");
+    updateObjUI();
+    try {
+      await loadPose();
+      if (!humanMode) return; // user toggled off while loading
+      humanState = "searching"; humanMiss = 0;
+      updateObjUI();
+      humanLoop();
+    } catch (e) {
+      humanMode = false; humanState = "off";
+      btn.classList.remove("on");
+      updateObjUI();
+      if (objPill) {
+        objPill.classList.remove("hidden");
+        objPill.classList.add("weak");
+        objPill.textContent = "pose model needs network access — open the github pages link";
+      }
+    }
   });
 
   // =====================================================================
@@ -1451,7 +1567,8 @@
     const RAD = tile * 0.27;
     // a ground-truth-controlled player is immovable: virtual athletes can't
     // shove a real body — they take the full bounce themselves
-    const anchored = a => !a.ai && objSnap && objState === "locked" && arMode;
+    const anchored = a => !a.ai && objSnap && arMode &&
+      (humanMode ? humanState === "locked" : objState === "locked");
     const live = athletes.filter(a => a.alive && a.jump <= 0); // airborne athletes sail over bodies
     for (let i = 0; i < live.length; i++) for (let j = i + 1; j < live.length; j++) {
       const a = live[i], b = live[j];
@@ -1626,10 +1743,21 @@
       ctx.fillStyle = v; ctx.fillRect(0, 0, innerWidth, innerHeight);
     }
 
-    // tracked-object reticle
-    if (arMode && objPos && objState !== "off") {
-      const sp = m3pt(procToScreenMat(), objPos.x, objPos.y);
-      const col = objState === "locked" ? "255,201,61" : "255,49,41";
+    // tracked-controller reticle (doll or person)
+    let retPos = null, retLocked = false;
+    if (arMode && humanMode && humanPos && humanState !== "off" && humanState !== "loading") {
+      retPos = humanPos; retLocked = humanState === "locked";
+      if (humanAnkles && retLocked) {
+        ctx.fillStyle = "rgba(255,201,61,0.9)";
+        for (const ap of humanAnkles) { ctx.beginPath(); ctx.arc(ap.x, ap.y, 6, 0, 7); ctx.fill(); }
+      }
+    } else if (arMode && !humanMode && objPos && objState !== "off") {
+      retPos = m3pt(procToScreenMat(), objPos.x, objPos.y);
+      retLocked = objState === "locked";
+    }
+    if (retPos) {
+      const sp = retPos;
+      const col = retLocked ? "255,201,61" : "255,49,41";
       const pul = 0.7 + 0.3 * Math.sin(performance.now() / 150);
       ctx.strokeStyle = `rgba(${col},${pul})`;
       ctx.lineWidth = 2;
