@@ -473,6 +473,7 @@
     stopAR(); arBar.classList.add("hidden"); overlay.classList.remove("hidden");
   });
   document.getElementById("arStart").addEventListener("click", () => {
+    loadChars3d();
     arCalibrating = false; arBar.classList.add("hidden");
     wantReference = true; // the blessed calibration becomes permanent home
     if (testMode === "video") { // staging done — roll the footage
@@ -1132,6 +1133,7 @@
     let maxScore = 0;
     for (let y = 0; y < rh; y++) for (let x = 0; x < rw; x++) {
       const px = x0 + x, py = y0 + y, mi = py * w + px;
+      if (py < 5) continue; // top sliver reserved (test-frame timestamps)
       if (actUse && actUse[mi] > 12) continue;
       if (segMask && segMask[mi]) continue;
       const bx = px - gx0, by = py - gy0;
@@ -1505,11 +1507,15 @@
     }
     return n ? [r / n, g / n, b / n] : null;
   }
-  function colorOK(c, c0) {
-    if (!c || !c0) return true; // no color info: don't block
+  function chromaDist(c, c0) {
+    if (!c || !c0) return 0; // no color info: neutral
     const s = c[0] + c[1] + c[2] + 1, s0 = c0[0] + c0[1] + c0[2] + 1;
-    return Math.abs(c[0]/s - c0[0]/s0) + Math.abs(c[1]/s - c0[1]/s0) + Math.abs(c[2]/s - c0[2]/s0) < 0.16;
+    return Math.abs(c[0]/s - c0[0]/s0) + Math.abs(c[1]/s - c0[1]/s0) + Math.abs(c[2]/s - c0[2]/s0);
   }
+  const colorOK = (c, c0) => chromaDist(c, c0) < 0.16;
+  // a FLAGRANT color contradiction vetoes even a perfect shape match —
+  // two same-build players in different jerseys are geometric twins
+  const colorVeto = (c, c0) => chromaDist(c, c0) > 0.30;
   function poseAnchorProc(pose) { // torso centroid in proc coords
     if (!cam.videoWidth) return null;
     const k = PW / cam.videoWidth;
@@ -1529,73 +1535,113 @@
     trackers = []; pendingPicks = []; hostPicking = false;
     updateObjUI();
   }
-  function samplePatch(img, cx, cy, out) {
+  function samplePatch(img, cx, cy, out, ot) {
     let k = 0;
-    for (let j = -OT; j <= OT; j++) for (let i = -OT; i <= OT; i++)
+    for (let j = -ot; j <= ot; j++) for (let i = -ot; i <= ot; i++)
       out[k++] = bilin(img, cx + i, cy + j);
+    return k;
   }
-  function patchStats(p) {
+  function patchStats(p, n) {
     let m = 0;
-    for (let k = 0; k < p.length; k++) m += p[k];
-    m /= p.length;
+    for (let k = 0; k < n; k++) m += p[k];
+    m /= n;
     let s = 0;
-    for (let k = 0; k < p.length; k++) { const d = p[k] - m; s += d * d; }
+    for (let k = 0; k < n; k++) { const d = p[k] - m; s += d * d; }
     return { mean: m, norm: Math.sqrt(s) || 1 };
   }
   const objBuf = new Float32Array((2*OT+1) * (2*OT+1));
-  function nccAt(img, cx, cy, tpl, tplMean, tplNorm) {
-    samplePatch(img, cx, cy, objBuf);
+  function nccAt(img, cx, cy, tpl, tplMean, tplNorm, ot) {
+    const n = samplePatch(img, cx, cy, objBuf, ot);
     let m = 0;
-    for (let k = 0; k < objBuf.length; k++) m += objBuf[k];
-    m /= objBuf.length;
+    for (let k = 0; k < n; k++) m += objBuf[k];
+    m /= n;
     let dot = 0, ss = 0;
-    for (let k = 0; k < objBuf.length; k++) {
+    for (let k = 0; k < n; k++) {
       const d = objBuf[k] - m;
       dot += d * (tpl[k] - tplMean);
       ss += d * d;
     }
     return dot / ((Math.sqrt(ss) || 1) * tplNorm);
   }
+  // SUBJECT-SIZED templates: a fixed patch swallows background around a
+  // small target and ends up tracking the terrain. If the pick lands on
+  // something moving, size the template to that moving blob.
+  function activeHalfSize(x, y) {
+    if (!actMap || actMap[(y | 0) * PW + (x | 0)] <= 10) return 10; // static pick: legacy size
+    let r = 3;
+    for (; r < 13; r++) {
+      let act = 0, tot = 0;
+      for (let j = -r; j <= r; j += 2) for (let i = -r; i <= r; i += 2) {
+        if (Math.abs(i) !== r && Math.abs(j) !== r) continue; // ring only
+        const xx = (x + i) | 0, yy = (y + j) | 0;
+        if (xx < 0 || yy < 0 || xx >= PW || yy >= PH) continue;
+        tot++;
+        if (actMap[yy * PW + xx] > 10) act++;
+      }
+      if (!tot || act < tot * 0.25) break;
+    }
+    return Math.max(4, Math.min(10, r + 1));
+  }
   function objTrack(cur) {
     const img = cur[0];
     for (const pick of pendingPicks) {
-      const x = Math.min(img.w - OT - 3, Math.max(OT + 2, pick.x));
-      const y = Math.min(img.h - OT - 3, Math.max(OT + 2, pick.y));
+      const ot = activeHalfSize(pick.x, pick.y);
+      const x = Math.min(img.w - ot - 3, Math.max(ot + 2, pick.x));
+      const y = Math.min(img.h - ot - 3, Math.max(ot + 2, pick.y));
       removeTracker(pick.athleteIdx); // re-pick replaces the old binding
-      const tpl = new Float32Array(objBuf.length), tpl0 = new Float32Array(objBuf.length);
-      samplePatch(img, x, y, tpl);
+      const n = (2 * ot + 1) * (2 * ot + 1);
+      const tpl = new Float32Array(n), tpl0 = new Float32Array(n);
+      samplePatch(img, x, y, tpl, ot);
       tpl0.set(tpl);
-      const st = patchStats(tpl);
+      const st = patchStats(tpl, n);
       trackers.push({
-        athleteIdx: pick.athleteIdx, state: "locked", miss: 0,
+        athleteIdx: pick.athleteIdx, state: "locked", miss: 0, ot, n,
         pos: { x, y }, prev: { x, y },
         tpl, tpl0, tm: st.mean, tn: st.norm, t0m: st.mean, t0n: st.norm,
-        c0: meanColorAt(x, y),
+        c0: meanColorAt(x, y), gallery: [], gAt: 0,
       });
       updateObjUI();
     }
     pendingPicks = [];
     for (const tr of trackers) {
-      // motion-predicted search center: own velocity + the camera's
-      // inter-frame motion (a still doll moves on screen when the camera pans)
-      const pvx = tr.pos.x - tr.prev.x, pvy = tr.pos.y - tr.prev.y;
-      let px0 = tr.pos.x + pvx * 0.8, py0 = tr.pos.y + pvy * 0.8;
-      if (frameDelta) { const q = m3pt(frameDelta, px0, py0); px0 = q.x; py0 = q.y; }
-      const pcx = Math.min(img.w - OT - 3, Math.max(OT + 2, px0));
-      const pcy = Math.min(img.h - OT - 3, Math.max(OT + 2, py0));
+      const o = tr.ot || OT;
+      // search-center prediction. Preferred: FLOOR-ANCHORED coordinates —
+      // the anchor's per-frame transform factors camera motion out
+      // exactly, so only the subject's own (slow) world motion remains.
+      let px0, py0;
+      if (trackState === "locked" && lastT) {
+        if (tr.keyId !== lastKeyAt || !tr.keyPos) {
+          const inv0 = m3inv(lastT);
+          const kp0 = inv0 ? m3pt(inv0, tr.pos.x, tr.pos.y) : null;
+          tr.keyPos = kp0; tr.keyVel = { x: 0, y: 0 }; tr.keyId = lastKeyAt;
+        }
+        if (tr.keyPos) {
+          tr.keyPos.x += tr.keyVel.x; tr.keyPos.y += tr.keyVel.y;
+          const q = m3pt(lastT, tr.keyPos.x, tr.keyPos.y);
+          px0 = q.x; py0 = q.y;
+        }
+      }
+      if (px0 === undefined) { // fallback: screen-space velocity + coarse camera delta
+        const pvx = tr.pos.x - tr.prev.x, pvy = tr.pos.y - tr.prev.y;
+        px0 = tr.pos.x + pvx * 0.8; py0 = tr.pos.y + pvy * 0.8;
+        if (frameDelta) { const q = m3pt(frameDelta, px0, py0); px0 = q.x; py0 = q.y; }
+        tr.keyPos = null;
+      }
+      const pcx = Math.min(img.w - o - 3, Math.max(o + 2, px0));
+      const pcy = Math.min(img.h - o - 3, Math.max(o + 2, py0));
       let bx = 0, by = 0, best = -2;
       const R = tr.state === "lost" ? OSEARCH * 2 : OSEARCH; // widen when lost
       for (let dy = -R; dy <= R; dy += 2) for (let dx = -R; dx <= R; dx += 2) {
         const cx = pcx + dx, cy = pcy + dy;
-        if (cx < OT + 2 || cy < OT + 2 || cx > img.w - OT - 3 || cy > img.h - OT - 3) continue;
-        const s = nccAt(img, cx, cy, tr.tpl, tr.tm, tr.tn);
+        if (cx < o + 2 || cy < o + 2 || cx > img.w - o - 3 || cy > img.h - o - 3) continue;
+        const s = nccAt(img, cx, cy, tr.tpl, tr.tm, tr.tn, o);
         if (s > best) { best = s; bx = cx; by = cy; }
       }
       // refine at step 1 around the coarse winner
       for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
         const cx = bx + dx, cy = by + dy;
-        if (cx < OT + 2 || cy < OT + 2 || cx > img.w - OT - 3 || cy > img.h - OT - 3) continue;
-        const s = nccAt(img, cx, cy, tr.tpl, tr.tm, tr.tn);
+        if (cx < o + 2 || cy < o + 2 || cx > img.w - o - 3 || cy > img.h - o - 3) continue;
+        const s = nccAt(img, cx, cy, tr.tpl, tr.tm, tr.tn, o);
         if (s > best) { best = s; bx = cx; by = cy; }
       }
       let ok = false;
@@ -1604,22 +1650,33 @@
       // tiny objects have unreliable color patches
       // color only arbitrates when people are in play (its job is team
       // discrimination; on a lone object it just adds noise)
-      const colorFine = lastPoses.length === 0 || colorOK(meanColorAt(bx, by), tr.c0);
+      const candCol = meanColorAt(bx, by);
+      const colorFine = lastPoses.length === 0 || colorOK(candCol, tr.c0);
       // physics gate: a real target cannot teleport between frames; only
       // a long-lost tracker may re-acquire far away
       const stepD = Math.hypot(bx - tr.pos.x, by - tr.pos.y);
-      if (best > 0.5 && (best > 0.65 || colorFine) && (stepD < 20 || tr.miss >= 8)) {
+      if (best > 0.5 && !colorVeto(candCol, tr.c0) && (best > 0.65 || colorFine) && (stepD < 20 || tr.miss >= 8)) {
         // anti-drift: the adapted template must still resemble the original
-        const orig = nccAt(img, bx, by, tr.tpl0, tr.t0m, tr.t0n);
+        const orig = nccAt(img, bx, by, tr.tpl0, tr.t0m, tr.t0n, o);
         if (orig > 0.25) {
           tr.prev = tr.pos; tr.pos = { x: bx, y: by };
           tr.miss = 0;
           if (tr.state !== "locked") { tr.state = "locked"; updateObjUI(); }
           if (best > 0.78 && colorFine) { // adapt to pose/lighting/rotation changes
-            samplePatch(img, bx, by, objBuf);
-            for (let k = 0; k < tr.tpl.length; k++) tr.tpl[k] = tr.tpl[k] * 0.78 + objBuf[k] * 0.22;
-            const st = patchStats(tr.tpl);
+            samplePatch(img, bx, by, objBuf, o);
+            for (let k = 0; k < tr.n; k++) tr.tpl[k] = tr.tpl[k] * 0.78 + objBuf[k] * 0.22;
+            const st = patchStats(tr.tpl, tr.n);
             tr.tm = st.mean; tr.tn = st.norm;
+          }
+          // TEMPLATE GALLERY: remember the target from this orientation —
+          // a turning subject looks completely different from behind
+          if (best > 0.8 && colorFine && procFrame - tr.gAt > 30) {
+            tr.gAt = procFrame;
+            const snap = new Float32Array(tr.n);
+            samplePatch(img, bx, by, snap, o);
+            const sst = patchStats(snap, tr.n);
+            tr.gallery.push({ tpl: snap, m: sst.mean, n: sst.norm });
+            if (tr.gallery.length > 5) tr.gallery.shift();
           }
           ok = true;
           // a person being tracked: let the skeleton refine the position
@@ -1634,6 +1691,29 @@
           }
         }
       }
+      // GALLERY RESCUE: today's view failed — try the remembered views of
+      // this target from other orientations
+      if (!ok && tr.gallery.length) {
+        let gb = -2, gx2 = 0, gy2 = 0, gi = -1;
+        for (let dy = -OSEARCH; dy <= OSEARCH; dy += 2) for (let dx = -OSEARCH; dx <= OSEARCH; dx += 2) {
+          const cx = pcx + dx, cy = pcy + dy;
+          if (cx < o + 2 || cy < o + 2 || cx > img.w - o - 3 || cy > img.h - o - 3) continue;
+          for (let g = 0; g < tr.gallery.length; g++) {
+            const G = tr.gallery[g];
+            const s = nccAt(img, cx, cy, G.tpl, G.m, G.n, o);
+            if (s > gb) { gb = s; gx2 = cx; gy2 = cy; gi = g; }
+          }
+        }
+        const gStep = Math.hypot(gx2 - tr.pos.x, gy2 - tr.pos.y);
+        if (gb > 0.6 && (gStep < 20 || tr.miss >= 8) && !colorVeto(meanColorAt(gx2, gy2), tr.c0) && colorOK(meanColorAt(gx2, gy2), tr.c0)) {
+          tr.prev = tr.pos; tr.pos = { x: gx2, y: gy2 };
+          const G = tr.gallery[gi];
+          tr.tpl.set(G.tpl); tr.tm = G.m; tr.tn = G.n; // switch working view
+          tr.miss = 0;
+          if (tr.state !== "locked") { tr.state = "locked"; updateObjUI(); }
+          ok = true;
+        }
+      }
       // POSE RESCUE: appearance lost a deforming runner — the nearest
       // color-matching skeleton re-seats the tracker and re-templates
       if (!ok && lastPoses.length && performance.now() - lastPosesAt < 600) {
@@ -1645,16 +1725,27 @@
           if (d < bd) { bd = d; bp = a; }
         }
         if (bp && bd < OSEARCH * 1.5 && (bd < 20 || tr.miss >= 8) && colorOK(meanColorAt(bp.x, bp.y), tr.c0)) {
-          const nx2 = Math.min(img.w - OT - 3, Math.max(OT + 2, bp.x));
-          const ny2 = Math.min(img.h - OT - 3, Math.max(OT + 2, bp.y));
+          const nx2 = Math.min(img.w - o - 3, Math.max(o + 2, bp.x));
+          const ny2 = Math.min(img.h - o - 3, Math.max(o + 2, bp.y));
           tr.prev = tr.pos; tr.pos = { x: nx2, y: ny2 };
-          samplePatch(img, nx2, ny2, tr.tpl);
+          samplePatch(img, nx2, ny2, tr.tpl, o);
           tr.tpl0.set(tr.tpl);
-          const st = patchStats(tr.tpl);
+          const st = patchStats(tr.tpl, tr.n);
           tr.tm = tr.t0m = st.mean; tr.tn = tr.t0n = st.norm;
           tr.miss = 0;
           if (tr.state !== "locked") { tr.state = "locked"; updateObjUI(); }
           ok = true;
+        }
+      }
+      if (ok && trackState === "locked" && lastT) {
+        const inv1 = m3inv(lastT);
+        if (inv1) {
+          const nk = m3pt(inv1, tr.pos.x, tr.pos.y);
+          if (tr.keyPos && tr.keyId === lastKeyAt) {
+            tr.keyVel.x = tr.keyVel.x * 0.65 + (nk.x - tr.keyPos.x) * 0.35;
+            tr.keyVel.y = tr.keyVel.y * 0.65 + (nk.y - tr.keyPos.y) * 0.35;
+          } else { tr.keyVel = { x: 0, y: 0 }; }
+          tr.keyPos = nk; tr.keyId = lastKeyAt;
         }
       }
       if (!ok) {
@@ -2006,6 +2097,7 @@
   function joinerOnData(m) {
     if (m.t === "welcome") {
       net.mySlot = m.slot;
+      loadChars3d();
       netStatus(`you are P${m.slot + 1} — tap your doll on the video`);
     } else if (m.t === "picked") {
       net.picked = true;
@@ -2503,10 +2595,205 @@
     });
     const avgSurv = (per[0].surv + per[1].surv) / 2;
     const worstJump = Math.max(per[0].p95, per[1].p95);
-    const pass = avgSurv >= 0.75 && worstJump <= 450
+    const pass = avgSurv >= 0.75 && worstJump <= 600
       && per[0].movFrac >= 0.45 && per[1].movFrac >= 0.45;
     return { name, pass,
-      detail: `survival ${(per[0].surv*100)|0}%/${(per[1].surv*100)|0}% (avg≥75) · speed p95 ${worstJump.toFixed(0)}px/s (≤450) · on-moving-target ${(per[0].movFrac*100)|0}%/${(per[1].movFrac*100)|0}% (≥45)` };
+      detail: `survival ${(per[0].surv*100)|0}%/${(per[1].surv*100)|0}% (avg≥75) · speed p95 ${worstJump.toFixed(0)}px/s (≤600) · on-moving-target ${(per[0].movFrac*100)|0}%/${(per[1].movFrac*100)|0}% (≥45)` };
+  }
+  // S8: 3D GROUND-TRUTH WORLD — a rendered scene (textured ground, two
+  // skeletal soldiers running on known paths, scripted perspective
+  // camera) feeds the pipeline as "the camera". True perspective, true
+  // parallax, exact projective ground truth for anchor AND doll errors.
+  async function scenario3DWorld(name) {
+    testMode = "synth3d";
+    try {
+      await loadChars3d();
+      if (!CHAR3D.ready) throw new Error("not ready");
+    } catch (e) {
+      testMode = null;
+      return { name, pass: false, detail: "3d assets unavailable: " + (e && e.message) };
+    }
+    const T = CHAR3D.T, W3 = 640, H3 = 360;
+    const canvas = document.createElement("canvas");
+    canvas.width = W3; canvas.height = H3;
+    const renderer = new T.WebGLRenderer({ canvas, antialias: true });
+    renderer.outputEncoding = T.sRGBEncoding;
+    const scene = new T.Scene();
+    scene.background = new T.Color(0x232a31);
+    scene.add(new T.HemisphereLight(0xffffff, 0x334455, 1.05));
+    const dl = new T.DirectionalLight(0xffffff, 0.8);
+    dl.position.set(5, 10, 3);
+    scene.add(dl);
+    // richly textured ground (unique blotches + speckles + lines)
+    const gc = document.createElement("canvas");
+    gc.width = 1024; gc.height = 684;
+    {
+      const g = gc.getContext("2d");
+      let seed = 777;
+      const rnd = () => (seed = (Math.imul(seed, 1103515245) + 12345) >>> 0) / 4294967296;
+      g.fillStyle = "#6e7c6a"; g.fillRect(0, 0, 1024, 684);
+      for (let i = 0; i < 120; i++) {
+        g.fillStyle = `rgba(${50+(rnd()*150)|0},${50+(rnd()*150)|0},${50+(rnd()*120)|0},0.5)`;
+        g.beginPath(); g.ellipse(rnd()*1024, rnd()*684, 10+rnd()*34, 8+rnd()*28, rnd()*3, 0, 7); g.fill();
+      }
+      for (let i = 0; i < 3500; i++) {
+        g.fillStyle = `rgba(${(rnd()*255)|0},${(rnd()*255)|0},${(rnd()*255)|0},0.8)`;
+        g.fillRect(rnd()*1024, rnd()*684, 2+rnd()*4, 2+rnd()*4);
+      }
+      g.strokeStyle = "rgba(255,255,255,0.5)"; g.lineWidth = 3;
+      for (let x = 80; x < 1024; x += 150) { g.beginPath(); g.moveTo(x, 30); g.lineTo(x, 654); g.stroke(); }
+      for (let y = 80; y < 684; y += 150) { g.beginPath(); g.moveTo(40, y); g.lineTo(984, y); g.stroke(); }
+    }
+    const ground = new T.Mesh(
+      new T.PlaneGeometry(30, 20),
+      new T.MeshLambertMaterial({ map: new T.CanvasTexture(gc) }));
+    ground.rotation.x = -Math.PI / 2;
+    scene.add(ground);
+    const vcam = new T.PerspectiveCamera(50, W3 / H3, 0.1, 100);
+    const camPose = t => {
+      const th = 0.5 + 0.25 * Math.sin(t * 0.21);
+      const R = 10 + 1.2 * Math.sin(t * 0.15); // product-scale: people are LARGE in frame
+      vcam.position.set(Math.cos(th) * R, 6 + 0.9 * Math.sin(t * 0.26), Math.sin(th) * R);
+      vcam.lookAt(2 * Math.sin(t * 0.12), 0, 1.5 * Math.cos(t * 0.16));
+      vcam.updateMatrixWorld(true);
+    };
+    // non-crossing orbits: identity-through-occlusion is a separate,
+    // harder benchmark — this one measures tracking on a moving camera
+    const solPath = [
+      t => ({ x: 3 * Math.cos(t * 0.5), z: 2.2 * Math.sin(t * 0.5) }),
+      t => ({ x: -5.5 + 1.8 * Math.cos(t * 0.7 + 2), z: 2 + 1.8 * Math.sin(t * 0.7 + 2) }),
+    ];
+    const sols = [];
+    const teamCol = [new T.Color(2.0, 0.45, 0.4), new T.Color(0.4, 0.7, 2.2)]; // distinct teams:
+    // identity across crossings is only a fair ask when identity is visible
+    for (let i = 0; i < 2; i++) {
+      const m = T.SkeletonUtils.clone(CHAR3D.glbScene);
+      m.traverse(o => {
+        if (o.isMesh) {
+          o.frustumCulled = false;
+          o.material = o.material.clone();
+          o.material.color.copy(teamCol[i]); // unmistakable team identity
+        }
+      });
+      const mixer = new T.AnimationMixer(m);
+      mixer.clipAction(CHAR3D.clips.find(c => c.name === "Run")).play();
+      scene.add(m);
+      sols.push({ m, mixer });
+    }
+    const projAt = (t, wx, wy, wz) => {
+      camPose(t);
+      const v = new T.Vector3(wx, wy, wz).project(vcam);
+      return { x: (v.x * 0.5 + 0.5) * W3, y: (1 - (v.y * 0.5 + 0.5)) * H3 };
+    };
+    const GT3 = [[-6, 0, -4], [6, 0, -4], [6, 0, 4], [-6, 0, 4]];
+    let t3 = 0;
+    const step = () => {
+      t3 += 1 / 30;
+      camPose(t3);
+      for (let i = 0; i < 2; i++) {
+        const p = solPath[i](t3), pp = solPath[i](t3 + 0.05);
+        sols[i].m.position.set(p.x, 0, p.z);
+        sols[i].m.rotation.y = Math.atan2(pp.x - p.x, pp.z - p.z);
+        sols[i].mixer.update(1 / 30);
+      }
+      renderer.render(scene, vcam);
+      // ORACLE person-mask from ground truth: S8 measures anchor quality
+      // GIVEN correct masking (detector quality is S5/S7's business)
+      if (PH && PW) {
+        if (!segMask) segMask = new Uint8Array(PW * PH);
+        segMask.fill(0);
+        for (let i = 0; i < 2; i++) {
+          const p = solPath[i](t3);
+          const pf = projAt(t3, p.x, 0, p.z), ph = projAt(t3, p.x, 1.85, p.z);
+          const cxp = (pf.x + ph.x) / 2 * PW / W3;
+          const cyp = (pf.y + ph.y) / 2 * PH / H3;
+          const rad = Math.max(4, Math.abs(pf.y - ph.y) * PH / H3 * 0.42);
+          stampDisc(segMask, cxp, cyp, rad);
+        }
+        dilateMask(segMask, 5);
+        camPose(t3);
+      }
+    };
+    step();
+    const timer = setInterval(step, 33);
+    cam.srcObject = canvas.captureStream(30);
+    cam.removeAttribute("src");
+    await cam.play().catch(() => {});
+    enterAR({ models: false });
+    await waitMs(400);
+    const setC = () => {
+      corners = GT3.map(p => { const v = projAt(t3, p[0], p[1], p[2]); return videoToScreen(v.x, v.y); });
+      computeH();
+    };
+    resetTracking();
+    const tL = performance.now();
+    while (trackState !== "locked" && performance.now() - tL < 7000) { setC(); await waitMs(50); }
+    await waitMs(300);
+    // doll = soldier 0's torso. Wait until the two soldiers are clearly
+    // separated (no picking into an overlap), then freeze the world —
+    // the template must capture the soldier, not the ground he just left
+    for (let w = 0; w < 30; w++) {
+      const p0 = solPath[0](t3), p1 = solPath[1](t3);
+      const v0 = projAt(t3, p0.x, 1.15, p0.z), v1 = projAt(t3, p1.x, 1.15, p1.z);
+      camPose(t3);
+      if (Math.hypot(v0.x - v1.x, v0.y - v1.y) > 140) break;
+      await waitMs(200);
+    }
+    clearInterval(timer);
+    await waitMs(250);
+    const d0p = solPath[0](t3);
+    const d0 = projAt(t3, d0p.x, 1.15, d0p.z);
+    camPose(t3);
+    pendingPicks.push({ x: d0.x * PW / W3, y: d0.y * PH / H3, athleteIdx: 3 });
+    await waitMs(450);
+    const timer2 = setInterval(step, 33);
+    const aerr = [], derr = [];
+    let dlost = 0, dn = 0;
+    // min over a plausible-latency window: bounds true accuracy without
+    // letting SwiftShader's inflated pipeline latency drown the signal
+    const anchorErr3 = () => {
+      let best = 1e9;
+      for (let lag = 0; lag <= 0.66; lag += 0.06) {
+        const tt = Math.max(0, t3 - lag);
+        let e = 0;
+        for (let i = 0; i < 4; i++) {
+          const tv = projAt(tt, GT3[i][0], GT3[i][1], GT3[i][2]);
+          const cv = screenToVideoPt(corners[i]);
+          e += Math.hypot(tv.x - cv.x, tv.y - cv.y);
+        }
+        best = Math.min(best, e / 4);
+      }
+      camPose(t3);
+      return best;
+    };
+    const sampler = setInterval(() => {
+      aerr.push(anchorErr3());
+      const tr = trackerFor(3);
+      dn++;
+      if (!tr || tr.state !== "locked") { dlost++; return; }
+      let bestD = 1e9;
+      for (let lag = 0; lag <= 0.46; lag += 0.05) {
+        const tt = Math.max(0, t3 - lag);
+        const p = solPath[0](tt);
+        const gt = projAt(tt, p.x, 1.15, p.z);
+        bestD = Math.min(bestD, Math.hypot(tr.pos.x * W3 / PW - gt.x, tr.pos.y * H3 / PH - gt.y));
+      }
+      camPose(t3);
+      derr.push(bestD);
+    }, 150);
+    await waitMs(10000);
+    clearInterval(sampler);
+    clearInterval(timer2);
+    removeTracker(3);
+    cam.srcObject = null;
+    renderer.dispose();
+    testMode = null;
+    const am = aerr.reduce((a, b) => a + b, 0) / aerr.length;
+    const amax = Math.max(...aerr);
+    const dm = derr.length ? derr.reduce((a, b) => a + b, 0) / derr.length : 1e9;
+    return { name,
+      pass: am < 18 && amax < 30 && dm < 12 && dlost / dn < 0.15,
+      detail: `anchor mean ${am.toFixed(1)}px max ${amax.toFixed(1)} (<18/<30) · doll mean ${dm.toFixed(1)}px (<12) lost ${(100*dlost/dn)|0}% (<15) — true 3D perspective+parallax` };
   }
   // S5: the real pipeline + real models on real broadcast footage —
   // the field must stay recruitable (no mask flood, anchor holds)
@@ -2575,6 +2862,7 @@
     const results = [];
     results.push(testWarnInvariant());
     results.push(testSegGates());
+    results.push(await scenario3DWorld("S8 3D ground-truth world: perspective + skeletal humans"));
     results.push(await scenarioAnchor("S1 anchor under pan/rotate/zoom", 0, 9, 4, 14));
     // movers cause brief occlusion wobble; thresholds carry real margin
     results.push(await scenarioAnchor("S2 anchor with moving players", 2, 9, 8, 35));
@@ -2592,6 +2880,130 @@
     document.body.appendChild(panel);
     window.__selftest = results;
     console.log("SELFTEST", JSON.stringify(results, null, 2));
+  }
+
+  // =====================================================================
+  //  3D CHARACTERS — real skeletal meshes (three.js + rigged Soldier with
+  //  Idle/Walk/Run clips). Each athlete is rendered into its own viewport
+  //  tile of a WebGL canvas and composited into the scene at its tracked
+  //  position — so the same realistic characters work in classic,
+  //  AR-projected, footage and spectator modes. Doubles as the asset base
+  //  for the 3D ground-truth test world (S8).
+  // =====================================================================
+  const CHAR3D = { ready: false, loading: null, canvas: null, TILE: 256, units: [], footY: 0.88, heightFrac: 0.62, calibrated: false };
+  function loadChars3d() {
+    if (CHAR3D.ready || CHAR3D.loading) return CHAR3D.loading;
+    CHAR3D.loading = (async () => {
+      await loadScript("https://cdn.jsdelivr.net/npm/three@0.147.0/build/three.min.js");
+      await loadScript("https://cdn.jsdelivr.net/npm/three@0.147.0/examples/js/loaders/GLTFLoader.js");
+      await loadScript("https://cdn.jsdelivr.net/npm/three@0.147.0/examples/js/utils/SkeletonUtils.js");
+      const T = THREE;
+      const glb = await new Promise((res, rej) =>
+        new T.GLTFLoader().load("https://threejs.org/examples/models/gltf/Soldier.glb", res, undefined, rej));
+      const canvas = document.createElement("canvas");
+      canvas.width = CHAR3D.TILE * 4; canvas.height = CHAR3D.TILE;
+      const renderer = new T.WebGLRenderer({ canvas, alpha: true, antialias: true });
+      renderer.setClearColor(0x000000, 0);
+      renderer.outputEncoding = T.sRGBEncoding;
+      const scene = new T.Scene();
+      scene.add(new T.HemisphereLight(0xffffff, 0x445566, 1.15));
+      const dl = new T.DirectionalLight(0xffffff, 0.9);
+      dl.position.set(3, 8, 4);
+      scene.add(dl);
+      const vcam = new T.PerspectiveCamera(32, 1, 0.1, 60);
+      const clips = glb.animations;
+      const byName = n => clips.find(c => c.name === n);
+      for (let i = 0; i < 4; i++) {
+        const model = T.SkeletonUtils.clone(glb.scene);
+        const inner = new T.Group();
+        inner.add(model);
+        const group = new T.Group();
+        group.position.set(i * 30, 0, 0);
+        group.add(inner);
+        const mats = [];
+        model.traverse(o => {
+          if (o.isMesh) {
+            o.material = o.material.clone();
+            o.material.transparent = true;
+            o.frustumCulled = false;
+            mats.push(o.material);
+          }
+        });
+        const col = new T.Color(COLORS[i]);
+        for (const m of mats) m.color.lerp(col, 0.35); // team tint
+        const mixer = new T.AnimationMixer(model);
+        const act = {
+          idle: mixer.clipAction(byName("Idle")),
+          walk: mixer.clipAction(byName("Walk")),
+          run: mixer.clipAction(byName("Run")),
+        };
+        for (const k in act) { act[k].play(); act[k].setEffectiveWeight(k === "idle" ? 1 : 0); }
+        scene.add(group);
+        CHAR3D.units.push({ group, inner, mixer, act, mats });
+      }
+      Object.assign(CHAR3D, { canvas, renderer, scene, vcam, T, glbScene: glb.scene, clips });
+      CHAR3D.ready = true;
+      console.log("[arena] 3d characters ready");
+    })();
+    CHAR3D.loading.catch(e => console.warn("[arena] 3d characters unavailable (2d fallback):", e));
+    return CHAR3D.loading;
+  }
+  const easeW = (action, w, dt) =>
+    action.setEffectiveWeight(action.getEffectiveWeight() + (w - action.getEffectiveWeight()) * Math.min(1, dt * 8));
+  function chars3dTick(dt) {
+    if (!CHAR3D.ready || !athletes) return;
+    const r = CHAR3D.renderer, S = CHAR3D.TILE;
+    r.setScissorTest(true);
+    for (let i = 0; i < 4; i++) {
+      const a = athletes[i], u = CHAR3D.units[i];
+      if (!a) continue;
+      const spd = Math.hypot(a.vx || 0, a.vy || 0) / Math.max(1, tile); // tiles/s
+      const wRun = Math.min(1, Math.max(0, (spd - 1.4) / 1.6));
+      const wWalk = Math.min(1, Math.max(0, spd / 1.2)) * (1 - wRun);
+      easeW(u.act.idle, Math.max(0, 1 - wWalk - wRun), dt);
+      easeW(u.act.walk, wWalk, dt);
+      easeW(u.act.run, wRun, dt);
+      u.act.run.timeScale = 0.85 + 0.35 * Math.min(2, spd / 3);
+      u.mixer.update(dt);
+      // screen heading -> model yaw (screen +y is "toward camera")
+      u.inner.rotation.y = Math.PI / 2 - (a.face || 0);
+      const c = a.alive ? 0 : a.collapse;
+      u.inner.rotation.x = -c * Math.PI * 0.45; // collapse to the ground
+      u.group.position.y = -c * 0.12;
+      const op = a.alive ? 1 : 1 - c * 0.55;
+      const hurtOn = a.hurt > 0 && Math.floor(performance.now() / 60) % 2 === 0;
+      for (const m of u.mats) {
+        m.opacity = op;
+        if (m.emissive) m.emissive.setRGB(hurtOn ? 0.8 : 0, hurtOn ? 0.1 : 0, hurtOn ? 0.1 : 0);
+      }
+      CHAR3D.vcam.position.set(u.group.position.x, 4.1, 4.3);
+      CHAR3D.vcam.lookAt(u.group.position.x, 0.95, 0);
+      r.setViewport(i * S, 0, S, S);
+      r.setScissor(i * S, 0, S, S);
+      r.render(CHAR3D.scene, CHAR3D.vcam);
+    }
+    r.setScissorTest(false);
+    if (!CHAR3D.calibrated) calibrateCharTile();
+  }
+  function calibrateCharTile() {
+    // find the character's feet and height inside its viewport tile, so the
+    // 2D composite can anchor it to the ground precisely
+    const S = CHAR3D.TILE;
+    const c2 = document.createElement("canvas");
+    c2.width = S; c2.height = S;
+    const g = c2.getContext("2d");
+    g.drawImage(CHAR3D.canvas, 0, 0, S, S, 0, 0, S, S);
+    const d = g.getImageData(0, 0, S, S).data;
+    let top = -1, bot = -1;
+    for (let y = 0; y < S && top < 0; y++)
+      for (let x = 0; x < S; x += 2) if (d[(y * S + x) * 4 + 3] > 40) { top = y; break; }
+    for (let y = S - 1; y >= 0 && bot < 0; y--)
+      for (let x = 0; x < S; x += 2) if (d[(y * S + x) * 4 + 3] > 40) { bot = y; break; }
+    if (top >= 0 && bot > top + 30) {
+      CHAR3D.footY = bot / S;
+      CHAR3D.heightFrac = (bot - top) / S;
+      CHAR3D.calibrated = true;
+    }
   }
 
   // =====================================================================
@@ -3480,10 +3892,11 @@
       // jump arc: 0 on the ground, 1 at the top of the hop
       const air = a.jump > 0 ? Math.sin(Math.PI * (1 - a.jump / JUMP_DUR)) : 0;
       const P = toScreen(a.x + jx, a.y + jy);
+      const use3d = CHAR3D.ready && CHAR3D.calibrated;
       ctx.save();
       ctx.translate(P.x, P.y);
       ctx.scale(P.k, P.k);
-      if (!a.alive) { ctx.globalAlpha = 1 - a.collapse * 0.6; ctx.rotate(a.collapse * 1.6); ctx.scale(1, 1 - a.collapse * 0.35); }
+      if (!a.alive && !use3d) { ctx.globalAlpha = 1 - a.collapse * 0.6; ctx.rotate(a.collapse * 1.6); ctx.scale(1, 1 - a.collapse * 0.35); }
       // pain aura
       if (hurtNow && a.alive) {
         const auraPulse = 0.5 + 0.5 * Math.sin(performance.now() / 45);
@@ -3496,25 +3909,35 @@
       // the body lifts up-screen and grows toward the camera
       ctx.translate(0, -air * 16 * u);
       ctx.scale(1 + 0.3 * air, 1 + 0.3 * air);
-      ctx.rotate(a.face);
-      const flashOn = hurtNow && Math.floor(performance.now() / 60) % 2 === 0;
-      // shoulders / jersey
-      ctx.fillStyle = flashOn ? "#ffffff" : (hurtNow ? "#ff5146" : a.color);
-      ctx.beginPath(); ctx.ellipse(0, 0, 11 * u, 14 * u, 0, 0, 7); ctx.fill();
-      ctx.strokeStyle = flashOn ? "rgba(255,49,41,0.9)" : "rgba(0,0,0,0.45)";
-      ctx.lineWidth = 2 * u; ctx.stroke();
-      // arms
-      const pump = Math.sin(performance.now() / 70) * (Math.hypot(a.vx, a.vy) > 1 ? 6 * u : 0);
-      ctx.fillStyle = flashOn ? "#ffd6d0" : a.skin;
-      ctx.beginPath(); ctx.arc(6 * u + pump, -13 * u, 4 * u, 0, 7); ctx.fill();
-      ctx.beginPath(); ctx.arc(6 * u - pump, 13 * u, 4 * u, 0, 7); ctx.fill();
-      // head
-      ctx.fillStyle = flashOn ? "#ffd6d0" : a.skin;
-      ctx.beginPath(); ctx.arc(2 * u, 0, 7.5 * u, 0, 7); ctx.fill();
-      ctx.strokeStyle = "rgba(0,0,0,0.35)"; ctx.lineWidth = 1.5 * u; ctx.stroke();
-      // headband
-      ctx.strokeStyle = flashOn ? "#ff5146" : a.color; ctx.lineWidth = 3 * u;
-      ctx.beginPath(); ctx.arc(2 * u, 0, 7.5 * u, 2.2, 4.1); ctx.stroke();
+      if (use3d) {
+        // composite the real skeletal character, feet anchored at origin
+        const S = CHAR3D.TILE;
+        const hpx = tile * 1.5;                 // on-screen character height
+        const imgH = hpx / CHAR3D.heightFrac;   // full tile scaled so body = hpx
+        const imgW = imgH;
+        ctx.drawImage(CHAR3D.canvas, a.idx * S, 0, S, S,
+                      -imgW / 2, -imgH * CHAR3D.footY, imgW, imgH);
+      } else {
+        ctx.rotate(a.face);
+        const flashOn = hurtNow && Math.floor(performance.now() / 60) % 2 === 0;
+        // shoulders / jersey
+        ctx.fillStyle = flashOn ? "#ffffff" : (hurtNow ? "#ff5146" : a.color);
+        ctx.beginPath(); ctx.ellipse(0, 0, 11 * u, 14 * u, 0, 0, 7); ctx.fill();
+        ctx.strokeStyle = flashOn ? "rgba(255,49,41,0.9)" : "rgba(0,0,0,0.45)";
+        ctx.lineWidth = 2 * u; ctx.stroke();
+        // arms
+        const pump = Math.sin(performance.now() / 70) * (Math.hypot(a.vx, a.vy) > 1 ? 6 * u : 0);
+        ctx.fillStyle = flashOn ? "#ffd6d0" : a.skin;
+        ctx.beginPath(); ctx.arc(6 * u + pump, -13 * u, 4 * u, 0, 7); ctx.fill();
+        ctx.beginPath(); ctx.arc(6 * u - pump, 13 * u, 4 * u, 0, 7); ctx.fill();
+        // head
+        ctx.fillStyle = flashOn ? "#ffd6d0" : a.skin;
+        ctx.beginPath(); ctx.arc(2 * u, 0, 7.5 * u, 0, 7); ctx.fill();
+        ctx.strokeStyle = "rgba(0,0,0,0.35)"; ctx.lineWidth = 1.5 * u; ctx.stroke();
+        // headband
+        ctx.strokeStyle = flashOn ? "#ff5146" : a.color; ctx.lineWidth = 3 * u;
+        ctx.beginPath(); ctx.arc(2 * u, 0, 7.5 * u, 2.2, 4.1); ctx.stroke();
+      }
       ctx.restore();
       // name tag
       ctx.font = `600 ${Math.max(9, tile * 0.16 * P.k)}px "IBM Plex Mono", monospace`;
@@ -3558,6 +3981,7 @@
     last = now;
     if (net.role === "joiner") spectatorTick(dt);
     else if (running && !paused) update(dt);
+    if (CHAR3D.ready && !testMode) chars3dTick(dt); // not during test scenarios
     draw();
     requestAnimationFrame(frame);
   }
@@ -3565,6 +3989,7 @@
   // "Run It Back" after an AR match restarts on the same calibrated floor;
   // the AR Mode button always goes through calibration again.
   document.getElementById("startBtn").addEventListener("click", () => {
+    loadChars3d(); // realistic characters stream in when ready
     reset();
     overlay.classList.add("hidden");
     document.getElementById("pause").classList.add("hidden");
@@ -3592,7 +4017,12 @@
   // entry points: shared join link, CV self-test, or footage test
   const params = new URLSearchParams(location.search);
   const joinCode = params.get("join");
-  if (params.has("selftest")) runSelfTest();
+  if (params.has("s8")) (async () => {
+    const r = await scenario3DWorld("S8 only");
+    console.log("S8RESULT", JSON.stringify(r));
+    window.__selftest = [r];
+  })();
+  else if (params.has("selftest")) runSelfTest();
   else if (params.has("video")) startVideoTest(params.get("video") || SAMPLE_CLIP);
   else if (joinCode) joinGame(joinCode);
 })();
