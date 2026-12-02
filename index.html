@@ -1924,12 +1924,32 @@
   let testMode = null; // null | "video" | "synth"
   let kfPromotions = 0, weakFrames = 0, procN = 0;
 
+  let vidReversing = false;
+  // ping-pong playback: a loop's last->first frame jump is a hard cut
+  // that no tracker should be asked to survive; rewinding by seek steps
+  // keeps the content continuous in both directions (test mode only)
+  function pingPong() {
+    if (testMode !== "video" || !cam.duration) return;
+    if (!vidReversing) {
+      if (!cam.paused && cam.currentTime >= cam.duration - 0.15) {
+        vidReversing = true;
+        cam.pause();
+      }
+    } else {
+      cam.currentTime = Math.max(0.05, cam.currentTime - 0.066);
+      if (cam.currentTime <= 0.1) {
+        vidReversing = false;
+        cam.play().catch(() => {});
+      }
+    }
+  }
   function startVideoTest(src) {
     testMode = "video";
     cam.crossOrigin = "anonymous";
     cam.srcObject = null;
     cam.src = src;
-    cam.loop = true; cam.muted = true;
+    cam.loop = false; cam.muted = true;
+    setInterval(pingPong, 50);
     // staging phase: freeze on the first frame so anchors can be placed
     // on a still image; Start Match presses play
     cam.addEventListener("loadeddata", () => { cam.pause(); updateVidCtl(); }, { once: true });
@@ -1964,8 +1984,9 @@
       if (cam.duration) cam.currentTime = e.target.value / 1000 * cam.duration;
     });
     // a scrub is a scene cut: re-anchor cleanly at the new frame,
-    // keeping the corners exactly where they were placed
-    cam.addEventListener("seeked", () => { if (testMode === "video") resetTracking(); });
+    // keeping the corners exactly where they were placed (ping-pong
+    // rewind steps are continuous motion, not cuts — skip those)
+    cam.addEventListener("seeked", () => { if (testMode === "video" && !vidReversing) resetTracking(); });
     setInterval(() => { if (testMode === "video" && arCalibrating) updateVidCtl(); }, 250);
   }
   addEventListener("dragover", e => e.preventDefault());
