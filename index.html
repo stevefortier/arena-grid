@@ -41,6 +41,20 @@
     border: 1px solid rgba(255,201,61,.4);
   }
   #arBar .row { display: flex; gap: 10px; }
+  #vidCtl {
+    display: flex; align-items: center; gap: 10px;
+    background: rgba(10,12,16,.8); border: 1px solid rgba(94,200,229,.4);
+    border-radius: 999px; padding: 6px 14px;
+    pointer-events: auto;
+  }
+  #vidCtl.hidden { display: none; }
+  #vidCtl button {
+    width: 34px; height: 34px; border-radius: 50%; border: none;
+    background: var(--amber); color: var(--ground); font-size: 14px; cursor: pointer;
+    padding: 0 !important;
+  }
+  #vidCtl input[type=range] { width: min(52vw, 380px); accent-color: #ffc93d; }
+  #vidCtl span { font-size: 11px; color: var(--bone); font-variant-numeric: tabular-nums; }
   #arBar button {
     font-family: "Bebas Neue", "Arial Narrow", sans-serif;
     font-size: 20px; letter-spacing: 3px; border: none; border-radius: 3px;
@@ -247,6 +261,11 @@
 
 <div id="arBar" class="hidden">
   <span class="tip">point your camera at the floor · drag the corners to fit</span>
+  <div id="vidCtl" class="hidden">
+    <button id="vplay">▶</button>
+    <input id="vseek" type="range" min="0" max="1000" value="0">
+    <span id="vtime">0:00</span>
+  </div>
   <div class="row">
     <button id="arStart">Start Match</button>
     <button id="arCancel">Cancel</button>
@@ -454,6 +473,10 @@
   });
   document.getElementById("arStart").addEventListener("click", () => {
     arCalibrating = false; arBar.classList.add("hidden");
+    if (testMode === "video") { // staging done — roll the footage
+      document.getElementById("vidCtl").classList.add("hidden");
+      cam.play().catch(() => {});
+    }
     reset(); paused = false; running = true;
     if (hasTouch) document.body.classList.add("touch-live");
   });
@@ -1792,12 +1815,43 @@
     cam.srcObject = null;
     cam.src = src;
     cam.loop = true; cam.muted = true;
+    // staging phase: freeze on the first frame so anchors can be placed
+    // on a still image; Start Match presses play
+    cam.addEventListener("loadeddata", () => { cam.pause(); updateVidCtl(); }, { once: true });
     cam.play().catch(() => {});
     enterAR({ models: true });
+    document.getElementById("vidCtl").classList.remove("hidden");
+    wireVidCtl();
     setInterval(() => {
       if (testMode !== "video") return;
       netStatus(`🎬 footage test · feats ${keyFeats.length} · re-anchors ${kfPromotions} · weak ${(100 * weakFrames / Math.max(1, procN)).toFixed(0)}%`);
     }, 500);
+  }
+  // ---- playback controls for the staging phase ----
+  let vidCtlWired = false;
+  const fmtT = s => `${(s / 60) | 0}:${String((s | 0) % 60).padStart(2, "0")}`;
+  function updateVidCtl() {
+    const play = document.getElementById("vplay");
+    if (play) play.textContent = cam.paused ? "▶" : "⏸";
+    const seek = document.getElementById("vseek");
+    if (seek && cam.duration && !seek.matches(":active")) seek.value = Math.round(cam.currentTime / cam.duration * 1000);
+    const t = document.getElementById("vtime");
+    if (t) t.textContent = `${fmtT(cam.currentTime || 0)} / ${fmtT(cam.duration || 0)}`;
+  }
+  function wireVidCtl() {
+    if (vidCtlWired) return;
+    vidCtlWired = true;
+    document.getElementById("vplay").addEventListener("click", () => {
+      if (cam.paused) cam.play().catch(() => {}); else cam.pause();
+      updateVidCtl();
+    });
+    document.getElementById("vseek").addEventListener("input", e => {
+      if (cam.duration) cam.currentTime = e.target.value / 1000 * cam.duration;
+    });
+    // a scrub is a scene cut: re-anchor cleanly at the new frame,
+    // keeping the corners exactly where they were placed
+    cam.addEventListener("seeked", () => { if (testMode === "video") resetTracking(); });
+    setInterval(() => { if (testMode === "video" && arCalibrating) updateVidCtl(); }, 250);
   }
   addEventListener("dragover", e => e.preventDefault());
   addEventListener("drop", e => {
