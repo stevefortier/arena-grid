@@ -1375,6 +1375,25 @@
       }
     }
     if (T) {
+      // refinement pass: re-match with warps from this fit, re-solve.
+      // Each feature's stored position is upgraded to the refined one.
+      const pairsR = [];
+      const featR = [];
+      for (const f of keyFeats) {
+        if (!f.ok) continue;
+        const pp = m3pt(T, f.kx, f.ky);
+        if (pp.x < 5 || pp.y < 5 || pp.x > PW - 6 || pp.y > PH - 6) continue;
+        const iA2 = localInvAffine(T, f.kx, f.ky);
+        const r2 = lkTrack(keyPyr, curPyr, f.kx, f.ky, pp.x - f.kx, pp.y - f.ky, iA2);
+        if (r2) { pairsR.push([f.kx, f.ky, r2.x, r2.y]); featR.push([f, r2]); }
+      }
+      if (pairsR.length >= Math.max(10, pairs.length * 0.5)) {
+        const estR = estimateH(pairsR);
+        if (estR && estR.kept.length >= Math.max(10, pairsR.length * 0.5)) {
+          T = estR.T;
+          for (const [f, r2] of featR) { f.lx = r2.x; f.ly = r2.y; }
+        }
+      }
       lostAccX = 0; lostAccY = 0;
       // inter-frame camera motion: used to carry independent object
       // trackers (dolls) through pans and rotations
@@ -1533,6 +1552,81 @@
   // a FLAGRANT color contradiction vetoes even a perfect shape match —
   // two same-build players in different jerseys are geometric twins
   const colorVeto = (c, c0) => chromaDist(c, c0) > 0.30;
+  // FEET from the subject's mask/motion blob: the bottom band of the
+  // blob, split left/right. Feet are the true floor contact — a torso
+  // tracked at chest height projects onto the floor BEHIND the person.
+  function findFeet(tr) {
+    const cx = tr.pos.x, cy = tr.pos.y, o = Math.max(4, tr.ot || 10);
+    const personPass = maskRaw ? (i => maskRaw[i]) : null;
+    const motionPass = actMap ? (i => actMap[i] > 12) : null;
+    if (!personPass && !motionPass) return;
+    const x0 = Math.max(0, (cx - 2.4 * o) | 0), x1 = Math.min(PW - 1, (cx + 2.4 * o) | 0);
+    const yTop = Math.max(0, (cy - o) | 0);
+    let useMask = personPass, yBot = Math.min(PH - 1, (cy + 4.2 * o) | 0), bottom = -1;
+    const scan = () => {
+      bottom = -1;
+      for (let y = yBot; y >= yTop; y--)
+        for (let x = x0; x <= x1; x++)
+          if (useMask(y * PW + x)) { bottom = y; return; }
+    };
+    if (useMask) scan();
+    if ((bottom < 0 || bottom <= cy) && motionPass) {
+      useMask = motionPass;
+      yBot = Math.min(PH - 1, (cy + 2.6 * o) | 0);
+      scan();
+    }
+    if (bottom < 0 || bottom <= cy) return;
+    // bottom band -> column profile -> up to two clusters (the two feet)
+    const band0 = Math.max(yTop, bottom - Math.max(2, o * 0.3));
+    const cols = [];
+    for (let x = x0; x <= x1; x++) {
+      let hit = -1;
+      for (let y = bottom; y >= band0; y--) if (useMask(y * PW + x)) { hit = y; break; }
+      if (hit >= 0) cols.push({ x, y: hit });
+    }
+    if (!cols.length) return;
+    const clusters = [];
+    let cur = [cols[0]];
+    for (let i = 1; i < cols.length; i++) {
+      if (cols[i].x - cols[i - 1].x > 3) { clusters.push(cur); cur = []; }
+      cur.push(cols[i]);
+    }
+    clusters.push(cur);
+    clusters.sort((a, b) => b.length - a.length);
+    const cands = clusters.slice(0, 2).map(cl => {
+      let sx = 0, my = 0;
+      for (const c of cl) { sx += c.x; my = Math.max(my, c.y); }
+      return { x: sx / cl.length, y: my };
+    });
+    if (cands.length === 1) cands.push({ x: cands[0].x, y: cands[0].y });
+    // identity-stable association (left/right must not swap mid-stride)
+    if (!tr.feetTracks) {
+      tr.feetTracks = cands.map(c => ({ x: c.x, y: c.y, ar: null, still: 0, grounded: true }));
+    } else {
+      const T0 = tr.feetTracks;
+      const d = (t, c) => Math.hypot(t.x - c.x, t.y - c.y);
+      const straight = d(T0[0], cands[0]) + d(T0[1], cands[1]);
+      const crossed = d(T0[0], cands[1]) + d(T0[1], cands[0]);
+      const pair = straight <= crossed ? cands : [cands[1], cands[0]];
+      for (let i = 0; i < 2; i++) { T0[i].x = pair[i].x; T0[i].y = pair[i].y; }
+    }
+    // GROUNDED-NESS from gait: a stance foot is stationary in floor
+    // coordinates; a swinging foot sweeps fast. No depth sensor needed.
+    const M = procToScreenMat();
+    for (const ft of tr.feetTracks) {
+      const sp = m3pt(M, ft.x, ft.y);
+      const ar = screenToArena(sp.x, sp.y);
+      if (ar && ft.ar) {
+        const v = Math.hypot(ar.x - ft.ar.x, ar.y - ft.ar.y) / Math.max(1, tile);
+        if (v < 0.055) ft.still = Math.min(5, ft.still + 1);
+        else ft.still = Math.max(0, ft.still - 2);
+        ft.grounded = ft.still >= 2;
+      }
+      if (ar) ft.ar = ar;
+    }
+    tr.feet = tr.feetTracks.map(t => ({ x: t.x, y: t.y, grounded: t.grounded }));
+    tr.feetFrame = procFrame;
+  }
   function poseAnchorProc(pose) { // torso centroid in proc coords
     if (!cam.videoWidth) return null;
     const k = PW / cam.videoWidth;
@@ -1754,6 +1848,7 @@
           ok = true;
         }
       }
+      if (ok) findFeet(tr);
       if (ok && trackState === "locked" && lastT) {
         const inv1 = m3inv(lastT);
         if (inv1) {
@@ -1772,13 +1867,47 @@
     }
   }
   // controller's screen position -> arena coordinates (through the floor mapping)
+  function screenToArena(sx, sy) {
+    if (!Hm) return null;
+    const Hi = m3inv([Hm[0], Hm[1], Hm[2], Hm[3], Hm[4], Hm[5], Hm[6], Hm[7], 1]);
+    if (!Hi) return null;
+    const uv = m3pt(Hi, sx, sy);
+    if (!isFinite(uv.x) || !isFinite(uv.y)) return null;
+    return {
+      x: ox + Math.min(1.05, Math.max(-0.05, uv.x)) * COLS * tile,
+      y: oy + Math.min(1.05, Math.max(-0.05, uv.y)) * ROWS * tile,
+    };
+  }
+  function trackerFeetArena(idx) { // each foot's floor position, arena coords
+    const tr = trackerFor(idx);
+    if (!tr || tr.state !== "locked" || !tr.feet || procFrame - tr.feetFrame > 10) return null;
+    const M = procToScreenMat();
+    const out = [];
+    for (const f of tr.feet) {
+      const sp = m3pt(M, f.x, f.y);
+      const ar = screenToArena(sp.x, sp.y);
+      if (ar) out.push({ x: ar.x, y: ar.y, grounded: f.grounded !== false });
+    }
+    return out.length ? out : null;
+  }
   function objArenaTarget(idx) {
     let s = null;
     if (idx === 0 && humanMode) {
       if (humanState === "locked" && humanPos) s = humanPos;
     } else {
       const tr = trackerFor(idx);
-      if (tr && tr.state === "locked") s = m3pt(procToScreenMat(), tr.pos.x, tr.pos.y);
+      if (tr && tr.state === "locked") {
+        // feet midpoint when known — the TRUE floor contact; torso
+        // projects behind the person from a low camera
+        if (tr.feet && procFrame - tr.feetFrame <= 10) {
+          const M = procToScreenMat();
+          const a = m3pt(M, tr.feet[0].x, tr.feet[0].y);
+          const b = m3pt(M, tr.feet[1].x, tr.feet[1].y);
+          s = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
+        } else {
+          s = m3pt(procToScreenMat(), tr.pos.x, tr.pos.y);
+        }
+      }
     }
     if (!s || !Hm) return null;
     const Hi = m3inv([Hm[0], Hm[1], Hm[2], Hm[3], Hm[4], Hm[5], Hm[6], Hm[7], 1]);
@@ -2770,10 +2899,14 @@
       const mixer = new T.AnimationMixer(m);
       mixer.clipAction(CHAR3D.clips.find(c => c.name === "Run")).play();
       scene.add(m);
-      sols.push({ m, mixer });
+      const bones = [];
+      m.traverse(o => { if (o.isBone && /Foot$/.test(o.name)) bones.push(o); });
+      sols.push({ m, mixer, bones });
     }
+    const feetLog = []; // exact skeletal ground truth, ring-buffered for lag scoring
+    const tmpV = new T.Vector3();
     const world = {
-      canvas, renderer, GT3, solPath, t3: 0,
+      canvas, renderer, GT3, solPath, feetLog, t3: 0,
       projAt(t, wx, wy, wz) {
         camPose(t);
         const v = new T.Vector3(wx, wy, wz).project(vcam);
@@ -2791,6 +2924,16 @@
           sols[i].mixer.update(1 / 30);
         }
         renderer.render(scene, vcam);
+        // log the ACTUAL ankle-bone world positions (exact feet truth)
+        if (sols[0].bones.length >= 2) {
+          const entry = { t, feet: [] };
+          for (const b of sols[0].bones.slice(0, 2)) {
+            b.getWorldPosition(tmpV);
+            entry.feet.push([tmpV.x, tmpV.y, tmpV.z]);
+          }
+          feetLog.push(entry);
+          if (feetLog.length > 30) feetLog.shift();
+        }
         // oracle person-mask from ground truth
         if (PH && PW) {
           if (!segMask) segMask = new Uint8Array(PW * PH);
@@ -2798,11 +2941,15 @@
           for (let i = 0; i < 2; i++) {
             const p = solPath[i](t);
             const pf = world.projAt(t, p.x, 0, p.z), phd = world.projAt(t, p.x, 1.85, p.z);
-            const cxp = (pf.x + phd.x) / 2 * PW / W3;
-            const cyp = (pf.y + phd.y) / 2 * PH / H3;
-            const rad = Math.max(4, Math.abs(pf.y - phd.y) * PH / H3 * 0.42);
-            stampDisc(segMask, cxp, cyp, rad);
+            const h = Math.abs(pf.y - phd.y) * PH / H3;
+            for (const f of [0.06, 0.3, 0.55, 0.8]) { // feet -> head capsule
+              const px2 = (pf.x + (phd.x - pf.x) * f) * PW / W3;
+              const py2 = (pf.y + (phd.y - pf.y) * f) * PH / H3;
+              stampDisc(segMask, px2, py2, Math.max(3, h * (f < 0.15 ? 0.12 : 0.2)));
+            }
           }
+          if (!maskRaw) maskRaw = new Uint8Array(PW * PH);
+          maskRaw.set(segMask);
           dilateMask(segMask, 5);
           camPose(t);
         }
@@ -2906,12 +3053,19 @@
       const tr = trackerFor(3);
       dn++;
       if (!tr || tr.state !== "locked") { dlost++; return; }
+      // measured point: feet midpoint when found (true floor contact)
+      let mx, my;
+      if (tr.feet && procFrame - tr.feetFrame <= 10) {
+        mx = (tr.feet[0].x + tr.feet[1].x) / 2 * W3 / PW;
+        my = (tr.feet[0].y + tr.feet[1].y) / 2 * H3 / PH;
+      } else {
+        mx = tr.pos.x * W3 / PW; my = tr.pos.y * H3 / PH;
+      }
       let bestD = 1e9;
-      for (let lag = 0; lag <= 0.46; lag += 0.05) {
-        const tt = Math.max(0, world.t3 - lag);
-        const p = solPath[0](tt);
-        const gt = world.projAt(tt, p.x, 1.15, p.z);
-        bestD = Math.min(bestD, Math.hypot(tr.pos.x * W3 / PW - gt.x, tr.pos.y * H3 / PH - gt.y));
+      for (const entry of world.feetLog) {
+        const a2 = world.projAt(entry.t, entry.feet[0][0], 0.02, entry.feet[0][2]);
+        const b2 = world.projAt(entry.t, entry.feet[1][0], 0.02, entry.feet[1][2]);
+        bestD = Math.min(bestD, Math.hypot(mx - (a2.x + b2.x) / 2, my - (a2.y + b2.y) / 2));
       }
       world.restorePose();
       derr.push(bestD);
@@ -2928,7 +3082,7 @@
     const dm = derr.length ? derr.reduce((a, b) => a + b, 0) / derr.length : 1e9;
     return { name,
       pass: am < bars.am && amax < bars.amax && dm < bars.dm && dlost / dn < bars.dl,
-      detail: `anchor mean ${am.toFixed(1)}px max ${amax.toFixed(1)} (<${bars.am}/<${bars.amax}) · doll mean ${dm.toFixed(1)}px (<${bars.dm}) lost ${(100*dlost/dn)|0}% (<${(bars.dl*100)|0}) — ${envKey}/${camStyle}` };
+      detail: `anchor mean ${am.toFixed(1)}px max ${amax.toFixed(1)} (<${bars.am}/<${bars.amax}) · feet mean ${dm.toFixed(1)}px (<${bars.dm}) lost ${(100*dlost/dn)|0}% (<${(bars.dl*100)|0}) — ${envKey}/${camStyle}` };
   }
   // S5: the real pipeline + real models on real broadcast footage —
   // the field must stay recruitable (no mask flood, anchor holds)
@@ -2997,8 +3151,8 @@
     const results = [];
     results.push(testWarnInvariant());
     results.push(testSegGates());
-    results.push(await scenario3DWorld("S8 3D world: pitch, orbiting camera", "pitch", "orbit", { am: 18, amax: 30, dm: 12, dl: 0.15 }));
-    results.push(await scenario3DWorld("S9 3D world: parquet + furniture, handheld camera", "parquet", "handheld", { am: 18, amax: 30, dm: 12, dl: 0.15 }));
+    results.push(await scenario3DWorld("S8 3D world: pitch, orbiting camera", "pitch", "orbit", { am: 18, amax: 30, dm: 20, dl: 0.15 }));
+    results.push(await scenario3DWorld("S9 3D world: parquet + furniture, handheld camera", "parquet", "handheld", { am: 18, amax: 30, dm: 20, dl: 0.15 }));
     results.push(await scenarioAnchor("S1 anchor under pan/rotate/zoom", 0, 9, 4, 14));
     // movers cause brief occlusion wobble; thresholds carry real margin
     results.push(await scenarioAnchor("S2 anchor with moving players", 2, 9, 8, 35));
@@ -3633,11 +3787,18 @@
     // a LAN player's doll is always ground truth, whichever athlete slot it drives
     if (a.idx > 0 && arMode && trackerState(a.idx) === "locked") {
       const rt = objArenaTarget(a.idx);
-      if (rt) { snapTo(rt); return; }
+      if (rt) { a.feetA = trackerFeetArena(a.idx); snapTo(rt); return; }
     }
+    a.feetA = null;
     if (!a.ai) {
       const ot = arMode ? objArenaTarget(0) : null;
-      if (ot && objSnap) { snapTo(ot); return; }
+      if (ot && objSnap) {
+        a.feetA = humanMode && humanAnkles
+          ? humanAnkles.map(p => screenToArena(p.x, p.y)).filter(Boolean)
+          : trackerFeetArena(0);
+        snapTo(ot);
+        return;
+      }
       if (ot) {
         // chase the tracked object: speed proportional to distance, so the
         // athlete settles on the doll's spot instead of orbiting it
@@ -3758,9 +3919,14 @@
     collideAndClamp();
     for (const a of athletes) {
       if (!a.alive) continue;
-      const here = tileAt(a.x, a.y);
+      // damage contact points: each GROUNDED foot individually when known
+      // (a swinging or airborne foot touches nothing); else body center
+      const contacts = (a.feetA && a.feetA.length)
+        ? a.feetA.filter(p => p.grounded !== false)
+        : [{ x: a.x, y: a.y }];
+      const onBurn = contacts.some(p => { const t2 = tileAt(p.x, p.y); return t2 && t2.phase === "burn"; });
       // airborne = untouchable, unless this pattern's burn reaches high
-      const burning = here && here.phase === "burn" && (a.jump <= 0 || (curPat && curPat.noJump));
+      const burning = onBurn && (a.jump <= 0 || (curPat && curPat.noJump));
       a.dmgCd = Math.max(0, a.dmgCd - dt);
       if (burning && a.dmgCd <= 0) {
         // one discrete hit, then a mercy window before red can hurt again
@@ -3948,11 +4114,26 @@
       }
     }
     if (arMode) for (const tr of trackers) {
+      const M = procToScreenMat();
       reticles.push({
-        p: m3pt(procToScreenMat(), tr.pos.x, tr.pos.y),
+        p: m3pt(M, tr.pos.x, tr.pos.y),
         locked: tr.state === "locked",
         color: athletes[tr.athleteIdx]?.color || null,
       });
+      // the feet: the actual floor contacts driving position and damage
+      if (tr.feet && procFrame - tr.feetFrame <= 10) {
+        for (const f of tr.feet) {
+          const sp = m3pt(M, f.x, f.y);
+          ctx.beginPath(); ctx.arc(sp.x, sp.y, 5, 0, 7);
+          if (f.grounded !== false) {
+            ctx.fillStyle = "rgba(127,217,138,0.9)"; ctx.fill();
+            ctx.strokeStyle = "rgba(10,12,16,0.8)";
+          } else {
+            ctx.strokeStyle = "rgba(200,200,200,0.9)"; // in the air
+          }
+          ctx.lineWidth = 1.5; ctx.stroke();
+        }
+      }
     }
     for (const r of reticles) {
       const sp = r.p;
@@ -4176,7 +4357,7 @@
   if (params.has("s8")) (async () => {
     const envK = params.get("s8") || "pitch";
     const styleK = params.get("cam") || (envK === "pitch" ? "orbit" : "handheld");
-    const r = await scenario3DWorld("S8 only", envK, styleK, { am: 18, amax: 30, dm: 12, dl: 0.15 });
+    const r = await scenario3DWorld("S8 only", envK, styleK, { am: 18, amax: 30, dm: 20, dl: 0.15 });
     console.log("S8RESULT", JSON.stringify(r));
     window.__selftest = [r];
   })();
