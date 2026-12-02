@@ -756,12 +756,23 @@
     }
     const box = (ii, bx0, by0, bx1, by1) =>
       ii[(by1+1)*giw + bx1+1] - ii[by0*giw + bx1+1] - ii[(by1+1)*giw + bx0] + ii[by0*giw + bx0];
+    // motion mask sanity: if most of the region is "active", the CAMERA
+    // moved (pan/tilt) — per-pixel motion is then meaningless, bypass it
+    let actUse = null;
+    if (actMap) {
+      let act = 0, tot = 0;
+      for (let y = y0; y <= y1; y += 2) for (let x = x0; x <= x1; x += 2) {
+        tot++;
+        if (actMap[y * w + x] > 12) act++;
+      }
+      if (act < tot * 0.4) actUse = actMap;
+    }
     // score every pixel; masked (person / recently moving) pixels score 0
     const score = new Float32Array(rw * rh);
     let maxScore = 0;
     for (let y = 0; y < rh; y++) for (let x = 0; x < rw; x++) {
       const px = x0 + x, py = y0 + y, mi = py * w + px;
-      if (actMap && actMap[mi] > 14) continue;
+      if (actUse && actUse[mi] > 12) continue;
       if (segMask && segMask[mi]) continue;
       const bx = px - gx0, by = py - gy0;
       if (bx < 2 || by < 2 || bx > gw - 3 || by > gh - 3) continue;
@@ -772,7 +783,9 @@
       score[y * rw + x] = sc;
       if (sc > maxScore) maxScore = sc;
     }
-    const thr = Math.max(60, maxScore * 0.015);
+    // gentle adaptive threshold: one high-contrast object in frame (a
+    // shirt, a logo) must not price faint-but-real floor texture out
+    const thr = Math.max(35, maxScore * 0.004);
     const cand = [];
     for (let y = 1; y < rh - 1; y++) for (let x = 1; x < rw - 1; x++) {
       const sc = score[y*rw + x];
@@ -895,7 +908,9 @@
     } else {
       for (let i = 0; i < c0.length; i++) {
         const dd = Math.abs(c0[i] - prevL0[i]);
-        actMap[i] = Math.max(dd, actMap[i] * 0.9);
+        // long memory (~8s half-life): a person who shifted even once stays
+        // excluded from recruitment while they sit still afterwards
+        actMap[i] = Math.max(dd, actMap[i] * 0.997);
         prevL0[i] = c0[i];
       }
     }
@@ -932,7 +947,7 @@
       const regDiag = detRegion
         ? Math.hypot(detRegion.x1 - detRegion.x0, detRegion.y1 - detRegion.y0)
         : Math.hypot(PW, PH);
-      if (spread < regDiag * 0.4) {
+      if (spread < regDiag * 0.3) {
         weakWhy = "texture";
       } else if (imuActive() && imuStill()) {
         // IMU gate: device still but vision says the quad lurched -> scene motion
@@ -966,7 +981,7 @@
     }
     if (anchorPill) {
       anchorPill.textContent =
-        trackState === "locked" ? `⚓ anchored · ${live} pts` :
+        trackState === "locked" ? `⚓ anchored · ${live} pts${segMask ? " · 🙈" : ""}` :
         weakWhy === "texture" ? "⚠ need textured FLOOR in view — I can only see moving things" :
         weakWhy === "scene" ? "⚓ holding — something moved in the view" :
         "⚠ tracking weak — hold steadier";
@@ -2467,6 +2482,13 @@
     paused = false;
     running = true;
     if (hasTouch) document.body.classList.add("touch-live");
+  });
+
+  // TF.js caching to a damaged Chrome profile throws noisy (but harmless)
+  // IndexedDB rejections — keep them out of the console
+  addEventListener("unhandledrejection", e => {
+    const s = String(e.reason && e.reason.message || e.reason);
+    if (s.includes("NewWritableFile") || s.includes("IO error")) e.preventDefault();
   });
 
   reset();
