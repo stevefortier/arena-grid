@@ -3000,7 +3000,18 @@
         e += Math.hypot(tv.x - cv.x, tv.y - cv.y);
       }
       worldSim.restorePose();
-      netStatus(`🌍 ${envKey}/${camStyle || "handheld"} · anchor error vs truth ${(e / 4).toFixed(1)}px`);
+      let feetTxt = "";
+      const tr0 = trackerFor(3) || trackerFor(2) || trackerFor(0);
+      if (tr0 && tr0.feet && worldSim.feetLog.length) {
+        const entry = worldSim.feetLog[worldSim.feetLog.length - 1];
+        const a2 = worldSim.projAt(entry.t, entry.feet[0][0], 0.02, entry.feet[0][2]);
+        const b2 = worldSim.projAt(entry.t, entry.feet[1][0], 0.02, entry.feet[1][2]);
+        worldSim.restorePose();
+        const mxv = (tr0.feet[0].x + tr0.feet[1].x) / 2 * worldSim.W3 / PW;
+        const myv = (tr0.feet[0].y + tr0.feet[1].y) / 2 * worldSim.H3 / PH;
+        feetTxt = ` · feet err ${Math.hypot(mxv - (a2.x + b2.x) / 2, myv - (a2.y + b2.y) / 2).toFixed(0)}px`;
+      }
+      netStatus(`🌍 ${envKey}/${camStyle || "handheld"} · anchor err ${(e / 4).toFixed(1)}px${feetTxt}`);
     }, 500);
   }
   async function scenario3DWorld(name, envKey, camStyle, bars, mod) {
@@ -4117,6 +4128,17 @@
       worldSim.restorePose();
       ctx.closePath();
       ctx.stroke();
+      // TRUE feet of soldier 0 (skeletal ground truth), tiny lime dots
+      if (worldSim.feetLog.length) {
+        const entry = worldSim.feetLog[worldSim.feetLog.length - 1];
+        ctx.fillStyle = "rgba(127,217,138,0.85)";
+        for (const f of entry.feet) {
+          const tv = worldSim.projAt(entry.t, f[0], 0.02, f[2]);
+          const sp = videoToScreen(tv.x, tv.y);
+          ctx.beginPath(); ctx.arc(sp.x, sp.y, 3, 0, 7); ctx.fill();
+        }
+        worldSim.restorePose();
+      }
       ctx.restore();
     }
 
