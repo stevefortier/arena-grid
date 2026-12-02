@@ -411,6 +411,13 @@
       }
     }
     cam.srcObject = camStream;
+    // iOS asks per-site permission for gyroscope data (used by the
+    // anchor's scene-motion gate); must be requested from a user gesture
+    try {
+      if (window.DeviceMotionEvent && DeviceMotionEvent.requestPermission) {
+        await DeviceMotionEvent.requestPermission();
+      }
+    } catch (e) {}
     document.body.classList.add("ar");
     arMode = true; arCalibrating = true;
     corners = defaultCorners(); computeH();
@@ -524,6 +531,21 @@
   let PH = 0, procCanvas = null, procCtx = null;
   let keyPyr = null, curPyr = null, keyFeats = [], keyCorners = null;
   let Ts = null, lastT = null, failCount = 0, procFrame = 0, trackState = "off";
+  let detRegion = null, weakWhy = "";
+
+  // IMU gate: on devices with a gyroscope, "the scene jumped while the
+  // device was physically still" means something IN the scene moved (a
+  // face, a hand) — the anchor must hold, not follow it.
+  let imuRotSmooth = 0, imuLastEvt = 0;
+  addEventListener("devicemotion", e => {
+    const r = e.rotationRate;
+    if (!r || r.alpha == null) return;
+    const m = Math.abs(r.alpha) + Math.abs(r.beta) + Math.abs(r.gamma);
+    imuRotSmooth = Math.max(m, imuRotSmooth * 0.85);
+    imuLastEvt = performance.now();
+  });
+  const imuActive = () => performance.now() - imuLastEvt < 1000;
+  const imuStill = () => imuRotSmooth < 20; // deg/s, summed axes
   const lkIv = new Float32Array(81), lkIx = new Float32Array(81), lkIy = new Float32Array(81), lkCv = new Float32Array(81);
   const anchorPill = document.getElementById("anchor");
 
@@ -669,6 +691,7 @@
     const ex = (xx-nx)*0.3, ey = (xy-ny)*0.3;
     const x0 = Math.max(6, nx-ex) | 0, x1 = Math.min(w-7, xx+ex) | 0;
     const y0 = Math.max(6, ny-ey) | 0, y1 = Math.min(h-7, xy+ey) | 0;
+    detRegion = { x0, y0, x1, y1 };
     const cand = [];
     for (let y = y0; y <= y1; y += 2) for (let x = x0; x <= x1; x += 2) {
       let Sxx = 0, Sxy = 0, Syy = 0;
@@ -724,7 +747,7 @@
         const p = m3pt(T, x, y);
         return (p.x-X)**2 + (p.y-Y)**2 < th;
       });
-      if (round === 2) return kept.length >= 10 ? T : null;
+      if (round === 2) return kept.length >= 10 ? { T, kept } : null;
       active = kept;
     }
     return null;
@@ -777,14 +800,47 @@
     if (!keyFeats.length) { makeKeyframe(curPyr); return; }
     // match the ORIGINAL keyframe features against the current frame;
     // each feature's last-seen position only seeds the search
-    const pairs = [];
+    const pairs = [], pairFeat = [];
     let live = 0;
     for (const f of keyFeats) {
       const iA = localInvAffine(lastT, f.kx, f.ky);
       const r = lkTrack(keyPyr, curPyr, f.kx, f.ky, f.lx - f.kx, f.ly - f.ky, iA);
-      if (r) { f.lx = r.x; f.ly = r.y; pairs.push([f.kx, f.ky, r.x, r.y]); live++; }
+      f.ok = !!r; f.inl = false;
+      if (r) { f.lx = r.x; f.ly = r.y; const pr = [f.kx, f.ky, r.x, r.y]; pairs.push(pr); pairFeat.push(f); live++; }
     }
-    const T = pairs.length >= 10 ? estimateH(pairs) : null;
+    const est = pairs.length >= 10 ? estimateH(pairs) : null;
+    let T = null;
+    weakWhy = "";
+    if (est) {
+      const ks = new Set(est.kept);
+      pairFeat.forEach((f, i) => f.inl = ks.has(pairs[i]));
+      // SPREAD GATE: if the consensus features all sit in one small patch
+      // (someone's face on a blank wall), they describe a moving object,
+      // not the camera — reject the update and hold the anchor.
+      let nx = 1e9, ny = 1e9, xx = -1e9, xy = -1e9;
+      for (const pr of est.kept) {
+        if (pr[2] < nx) nx = pr[2]; if (pr[3] < ny) ny = pr[3];
+        if (pr[2] > xx) xx = pr[2]; if (pr[3] > xy) xy = pr[3];
+      }
+      const spread = Math.hypot(xx - nx, xy - ny);
+      const regDiag = detRegion
+        ? Math.hypot(detRegion.x1 - detRegion.x0, detRegion.y1 - detRegion.y0)
+        : Math.hypot(PW, PH);
+      if (spread < regDiag * 0.4) {
+        weakWhy = "texture";
+      } else if (imuActive() && imuStill()) {
+        // IMU gate: device still but vision says the quad lurched -> scene motion
+        const Mx = procToScreenMat();
+        const TsNew = m3mul(Mx, m3mul(est.T, m3inv(Mx)));
+        const kcx = keyCorners.reduce((s, p) => s + p.x, 0) / 4;
+        const kcy = keyCorners.reduce((s, p) => s + p.y, 0) / 4;
+        const pNew = m3pt(TsNew, kcx, kcy), pOld = m3pt(Ts, kcx, kcy);
+        if (Math.hypot(pNew.x - pOld.x, pNew.y - pOld.y) > 12) weakWhy = "scene";
+        else T = est.T;
+      } else {
+        T = est.T;
+      }
+    }
     if (T) {
       lastT = T;
       const Mx = procToScreenMat();
@@ -796,13 +852,19 @@
       trackState = "locked"; failCount = 0;
       // the view has moved on from the keyframe: promote this frame before we lose lock
       if (live < 14) makeKeyframe(curPyr);
+    } else if (weakWhy) {
+      trackState = "lost"; // hold the anchor deliberately; re-anchoring won't help
     } else {
       trackState = "lost"; failCount++;       // freeze the quad rather than wander
       if (failCount > 20) makeKeyframe(curPyr); // re-anchor at the frozen pose
     }
     if (anchorPill) {
-      anchorPill.textContent = trackState === "locked" ? `⚓ anchored · ${live} pts` : "⚠ tracking weak — hold steadier";
-      anchorPill.classList.toggle("weak", trackState !== "locked");
+      anchorPill.textContent =
+        trackState === "locked" ? `⚓ anchored · ${live} pts` :
+        weakWhy === "texture" ? "⚠ need textured FLOOR in view — I can only see moving things" :
+        weakWhy === "scene" ? "⚓ holding — something moved in the view" :
+        "⚠ tracking weak — hold steadier";
+      anchorPill.classList.toggle("weak", trackState !== "locked" && weakWhy !== "scene");
     }
   }
   function resetTracking() {
@@ -2140,6 +2202,16 @@
         ctx.beginPath(); ctx.arc(p.x, p.y, 26, 0, 7); ctx.fill();
         ctx.fillStyle = "#ffc93d";
         ctx.beginPath(); ctx.arc(p.x, p.y, 7, 0, 7); ctx.fill();
+      }
+      // what the tracker is actually holding onto: green dots anchor the
+      // grid, amber are tracked but unused, red lost their match
+      if (keyFeats.length && cam.videoWidth) {
+        const Mx = procToScreenMat();
+        for (const f of keyFeats) {
+          const sp = m3pt(Mx, f.lx, f.ly);
+          ctx.fillStyle = f.inl ? "rgba(127,217,138,0.9)" : f.ok ? "rgba(255,201,61,0.65)" : "rgba(255,70,50,0.55)";
+          ctx.beginPath(); ctx.arc(sp.x, sp.y, 3.5, 0, 7); ctx.fill();
+        }
       }
       // edge chips for anchors that wandered off-screen: pinned to the
       // nearest screen edge, arrow pointing at the stray anchor — tap to recall
