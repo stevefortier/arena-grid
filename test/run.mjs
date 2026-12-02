@@ -19,7 +19,7 @@ const browser = await puppeteer.launch({
   headless: "new",
   userDataDir: profileDir,
   args: ["--mute-audio", "--autoplay-policy=no-user-gesture-required",
-         "--use-angle=swiftshader", "--window-size=1280,720"],
+         "--use-angle=swiftshader", "--enable-unsafe-swiftshader", "--window-size=1280,720"],
 });
 const cleanup = () => { try { rmSync(profileDir, { recursive: true, force: true }); } catch (e) {} };
 process.on("exit", cleanup);

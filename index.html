@@ -975,6 +975,7 @@
   function grabInto(pyr) {
     procCtx.drawImage(cam, 0, 0, PW, PH);
     const px = procCtx.getImageData(0, 0, PW, PH).data;
+    procRGBA = px; // keep color too — object identity needs it
     const d0 = pyr[0].data;
     for (let i = 0, j = 0; i < d0.length; i++, j += 4) d0[i] = (px[j] + 2*px[j+1] + px[j+2]) * 0.25;
     for (let L = 1; L < 3; L++) {
@@ -1486,9 +1487,39 @@
                                  // truth — the projector/real-players setup)
   // MULTI-TRACKER: one independent NCC tracker per athlete slot, so every
   // LAN player can bind their own physical doll (or their own shoes)
-  let trackers = [];             // per entry: {athleteIdx, state, pos, prev, tpl, tpl0, tm, tn, t0m, t0n, miss}
+  let trackers = [];             // per entry: {athleteIdx, state, pos, prev, tpl, tpl0, tm, tn, t0m, t0n, miss, c0}
   let pendingPicks = [];         // {x, y, athleteIdx} in proc coords
   let hostPicking = false;       // the host's own 🎯 pick flow (athlete 0)
+  let procRGBA = null;           // latest frame in color (set by grabInto)
+  let lastPoses = [], lastPosesAt = 0;
+
+  // chromaticity identity: lighting-insensitive color signature of the
+  // picked target — a pink jersey must not be swapped for a purple one
+  function meanColorAt(cx, cy) {
+    if (!procRGBA) return null;
+    const x0 = Math.max(0, (cx - 2) | 0), y0 = Math.max(0, (cy - 2) | 0);
+    let r = 0, g = 0, b = 0, n = 0;
+    for (let y = y0; y < y0 + 5 && y < PH; y++) for (let x = x0; x < x0 + 5 && x < PW; x++) {
+      const i = (y * PW + x) * 4;
+      r += procRGBA[i]; g += procRGBA[i + 1]; b += procRGBA[i + 2]; n++;
+    }
+    return n ? [r / n, g / n, b / n] : null;
+  }
+  function colorOK(c, c0) {
+    if (!c || !c0) return true; // no color info: don't block
+    const s = c[0] + c[1] + c[2] + 1, s0 = c0[0] + c0[1] + c0[2] + 1;
+    return Math.abs(c[0]/s - c0[0]/s0) + Math.abs(c[1]/s - c0[1]/s0) + Math.abs(c[2]/s - c0[2]/s0) < 0.16;
+  }
+  function poseAnchorProc(pose) { // torso centroid in proc coords
+    if (!cam.videoWidth) return null;
+    const k = PW / cam.videoWidth;
+    let x = 0, y = 0, n = 0;
+    for (const i of [5, 6, 11, 12]) {
+      const p = pose.keypoints[i];
+      if (p && p.score > 0.25) { x += p.x; y += p.y; n++; }
+    }
+    return n >= 2 ? { x: x / n * k, y: y / n * k } : null;
+  }
   const objPill = document.getElementById("objPill");
 
   const trackerFor = idx => trackers.find(t => t && t.athleteIdx === idx);
@@ -1539,6 +1570,7 @@
         athleteIdx: pick.athleteIdx, state: "locked", miss: 0,
         pos: { x, y }, prev: { x, y },
         tpl, tpl0, tm: st.mean, tn: st.norm, t0m: st.mean, t0n: st.norm,
+        c0: meanColorAt(x, y),
       });
       updateObjUI();
     }
@@ -1567,19 +1599,61 @@
         if (s > best) { best = s; bx = cx; by = cy; }
       }
       let ok = false;
-      if (best > 0.5) {
+      // color is a SOFT gate: it blocks marginal matches and adaptation
+      // (identity protection), but never a strong appearance match —
+      // tiny objects have unreliable color patches
+      // color only arbitrates when people are in play (its job is team
+      // discrimination; on a lone object it just adds noise)
+      const colorFine = lastPoses.length === 0 || colorOK(meanColorAt(bx, by), tr.c0);
+      // physics gate: a real target cannot teleport between frames; only
+      // a long-lost tracker may re-acquire far away
+      const stepD = Math.hypot(bx - tr.pos.x, by - tr.pos.y);
+      if (best > 0.5 && (best > 0.65 || colorFine) && (stepD < 20 || tr.miss >= 8)) {
         // anti-drift: the adapted template must still resemble the original
         const orig = nccAt(img, bx, by, tr.tpl0, tr.t0m, tr.t0n);
         if (orig > 0.25) {
           tr.prev = tr.pos; tr.pos = { x: bx, y: by };
           tr.miss = 0;
           if (tr.state !== "locked") { tr.state = "locked"; updateObjUI(); }
-          if (best > 0.78) { // adapt to pose/lighting/rotation changes
+          if (best > 0.78 && colorFine) { // adapt to pose/lighting/rotation changes
             samplePatch(img, bx, by, objBuf);
             for (let k = 0; k < tr.tpl.length; k++) tr.tpl[k] = tr.tpl[k] * 0.78 + objBuf[k] * 0.22;
             const st = patchStats(tr.tpl);
             tr.tm = st.mean; tr.tn = st.norm;
           }
+          ok = true;
+          // a person being tracked: let the skeleton refine the position
+          if (lastPoses.length && performance.now() - lastPosesAt < 600) {
+            for (const pose of lastPoses) {
+              const a = poseAnchorProc(pose);
+              if (a && Math.hypot(a.x - tr.pos.x, a.y - tr.pos.y) < 9) {
+                tr.pos = { x: tr.pos.x + (a.x - tr.pos.x) * 0.3, y: tr.pos.y + (a.y - tr.pos.y) * 0.3 };
+                break;
+              }
+            }
+          }
+        }
+      }
+      // POSE RESCUE: appearance lost a deforming runner — the nearest
+      // color-matching skeleton re-seats the tracker and re-templates
+      if (!ok && lastPoses.length && performance.now() - lastPosesAt < 600) {
+        let bp = null, bd = 1e9;
+        for (const pose of lastPoses) {
+          const a = poseAnchorProc(pose);
+          if (!a) continue;
+          const d = Math.hypot(a.x - tr.pos.x, a.y - tr.pos.y);
+          if (d < bd) { bd = d; bp = a; }
+        }
+        if (bp && bd < OSEARCH * 1.5 && (bd < 20 || tr.miss >= 8) && colorOK(meanColorAt(bp.x, bp.y), tr.c0)) {
+          const nx2 = Math.min(img.w - OT - 3, Math.max(OT + 2, bp.x));
+          const ny2 = Math.min(img.h - OT - 3, Math.max(OT + 2, bp.y));
+          tr.prev = tr.pos; tr.pos = { x: nx2, y: ny2 };
+          samplePatch(img, nx2, ny2, tr.tpl);
+          tr.tpl0.set(tr.tpl);
+          const st = patchStats(tr.tpl);
+          tr.tm = tr.t0m = st.mean; tr.tn = tr.t0n = st.norm;
+          tr.miss = 0;
+          if (tr.state !== "locked") { tr.state = "locked"; updateObjUI(); }
           ok = true;
         }
       }
@@ -1714,6 +1788,7 @@
       if (cam.readyState >= 2) {
         try {
           const poses = await poseDetector.estimatePoses(cam);
+          lastPoses = poses; lastPosesAt = performance.now();
           buildPersonMask(poses);
           if (humanMode) updateHumanFromPoses(poses);
         } catch (e) {}
@@ -2350,6 +2425,89 @@
     return { name, pass: mean < 8,
              detail: `baseline ${e0.toFixed(1)}px · after teleport-away-and-back mean ${mean.toFixed(1)}px (<8)` };
   }
+  // S7: static-camera futsal — players (pink vs purple teams) as dolls.
+  // No ground truth, so three proxies: tracker survival, no teleports,
+  // and agreement with the pose model's independent person detections.
+  const CLIP2 = "https://upload.wikimedia.org/wikipedia/commons/transcoded/e/e1/Liga_FUTVE_Futsal_Fem_2026_-_Tigres_Futsal_Club_vs_UDC_La_Castellana.webm/Liga_FUTVE_Futsal_Fem_2026_-_Tigres_Futsal_Club_vs_UDC_La_Castellana.webm.480p.vp9.webm";
+  async function scenarioPlayers(name) {
+    testMode = "footage";
+    try {
+      await Promise.race([
+        Promise.all([loadPose(), loadSegTask()]),
+        new Promise((_, rej) => setTimeout(() => rej(new Error("model load timeout")), 40000)),
+      ]);
+    } catch (e) {
+      testMode = null;
+      return { name, pass: false, detail: "models unavailable: " + (e && e.message) };
+    }
+    cam.crossOrigin = "anonymous";
+    cam.srcObject = null;
+    cam.src = CLIP2;
+    cam.muted = true; cam.loop = false;
+    await new Promise(res => {
+      cam.addEventListener("loadeddata", res, { once: true });
+      cam.play().catch(() => {});
+      setTimeout(res, 30000);
+    });
+    if (!cam.videoWidth) { testMode = null; return { name, pass: false, detail: "clip unavailable" }; }
+    cam.pause();
+    cam.currentTime = 1505; // elevated main camera, open play
+    await waitMs(1500);
+    enterAR({ models: true });
+    poseLoop();
+    const vw = cam.videoWidth, vh = cam.videoHeight;
+    corners = [[0.05, 0.40], [0.97, 0.40], [1.0, 0.99], [0.0, 0.99]]
+      .map(q => videoToScreen(q[0] * vw, q[1] * vh));
+    computeH();
+    resetTracking();
+    await waitMs(2500);
+    // picks verified against the actual t=1505 frame: purple front player
+    // (mid-left) and pink #6 (right). Note: players at this scale are
+    // invisible to MoveNet multipose, so pose assists are inert here —
+    // this scenario tests the appearance tracker on its own.
+    pendingPicks.push({ x: 0.215 * PW, y: 0.50 * PH, athleteIdx: 2 });
+    pendingPicks.push({ x: 0.925 * PW, y: 0.72 * PH, athleteIdx: 3 });
+    await waitMs(500);
+    cam.play().catch(() => {});
+    await waitMs(500);
+    const S = { 2: { n: 0, lock: 0, jumps: [], moving: 0, last: null },
+                3: { n: 0, lock: 0, jumps: [], moving: 0, last: null } };
+    for (let i = 0; i < 90; i++) {
+      await waitMs(150);
+      for (const idx of [2, 3]) {
+        const st = S[idx], tr = trackerFor(idx);
+        st.n++;
+        if (!tr || tr.state !== "locked") { st.last = null; continue; }
+        st.lock++;
+        const vx = tr.pos.x * vw / PW, vy = tr.pos.y * vh / PH;
+        const now = performance.now();
+        if (st.last) {
+          const dt = (now - st.last[2]) / 1000;
+          if (dt > 0.05) st.jumps.push(Math.hypot(vx - st.last[0], vy - st.last[1]) / dt);
+        }
+        st.last = [vx, vy, now];
+        // a tracker on a real player sits on recently-moving pixels; one
+        // stuck on a banner or the floor does not
+        if (actMap && actMap[(tr.pos.y | 0) * PW + (tr.pos.x | 0)] > 9) st.moving++;
+      }
+    }
+    cam.pause(); cam.removeAttribute("src");
+    removeTracker(2); removeTracker(3);
+    testMode = null;
+    const per = [2, 3].map(idx => {
+      const st = S[idx];
+      st.jumps.sort((a, b) => a - b);
+      return { surv: st.lock / st.n,
+               p95: st.jumps.length ? st.jumps[Math.min(st.jumps.length - 1, (st.jumps.length * 0.95) | 0)] : 1e9,
+               movFrac: st.lock ? st.moving / st.lock : 0 };
+    });
+    const avgSurv = (per[0].surv + per[1].surv) / 2;
+    const worstJump = Math.max(per[0].p95, per[1].p95);
+    const pass = avgSurv >= 0.75 && worstJump <= 450
+      && per[0].movFrac >= 0.45 && per[1].movFrac >= 0.45;
+    return { name, pass,
+      detail: `survival ${(per[0].surv*100)|0}%/${(per[1].surv*100)|0}% (avg≥75) · speed p95 ${worstJump.toFixed(0)}px/s (≤450) · on-moving-target ${(per[0].movFrac*100)|0}%/${(per[1].movFrac*100)|0}% (≥45)` };
+  }
   // S5: the real pipeline + real models on real broadcast footage —
   // the field must stay recruitable (no mask flood, anchor holds)
   async function scenarioFootage(name) {
@@ -2423,6 +2581,7 @@
     results.push(await scenarioDoll("S3 doll tracking on moving camera", 8));
     results.push(await scenarioReloc("S6 relocalization: same physical place after total loss"));
     results.push(await scenarioFootage("S5 real footage: beach soccer anchoring"));
+    results.push(await scenarioPlayers("S7 static camera: players as dolls"));
     testMode = null;
     stopAR();
     const panel = document.createElement("div");
