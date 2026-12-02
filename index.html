@@ -422,6 +422,7 @@
     arMode = true; arCalibrating = true;
     corners = defaultCorners(); computeH();
     resetTracking();
+    loadSegmenter(); // person-exclusion mask warms up in the background
     document.getElementById("anchor").classList.remove("hidden");
     overlay.classList.add("hidden");
     arBar.classList.remove("hidden");
@@ -532,6 +533,43 @@
   let keyPyr = null, curPyr = null, keyFeats = [], keyCorners = null;
   let Ts = null, lastT = null, failCount = 0, procFrame = 0, trackState = "off";
   let detRegion = null, weakWhy = "";
+  // exclusion masks for feature recruitment:
+  // actMap — per-pixel temporal activity (anything that moved recently)
+  // segMask — person segmentation (loaded in the background; best-effort)
+  let actMap = null, prevL0 = null;
+  let segmenter = null, segMask = null, segBusy = false, segLoading = null;
+
+  function loadSegmenter() {
+    if (segmenter || segLoading) return segLoading;
+    segLoading = (async () => {
+      if (!window.tf) await loadScript("https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4/dist/tf.min.js");
+      await loadScript("https://cdn.jsdelivr.net/npm/@tensorflow-models/body-segmentation@1/dist/body-segmentation.min.js");
+      await tf.ready();
+      segmenter = await bodySegmentation.createSegmenter(
+        bodySegmentation.SupportedModels.MediaPipeSelfieSegmentation,
+        { runtime: "tfjs" }
+      );
+    })().catch(() => { segmenter = null; }); // no network -> motion mask only
+    return segLoading;
+  }
+  async function updateSegMask() {
+    if (!segmenter || segBusy || !cam.videoWidth) return;
+    segBusy = true;
+    try {
+      const seg = await segmenter.segmentPeople(cam);
+      if (seg.length) {
+        const im = await bodySegmentation.toBinaryMask(
+          seg, { r: 255, g: 0, b: 0, a: 255 }, { r: 0, g: 0, b: 0, a: 0 }, false, 0.6);
+        const mw = im.width, mh = im.height, md = im.data;
+        if (!segMask) segMask = new Uint8Array(PW * PH);
+        for (let y = 0; y < PH; y++) for (let x = 0; x < PW; x++) {
+          const sx = (x / PW * mw) | 0, sy = (y / PH * mh) | 0;
+          segMask[y * PW + x] = md[(sy * mw + sx) * 4] > 127 ? 1 : 0;
+        }
+      } else if (segMask) segMask.fill(0);
+    } catch (e) {}
+    segBusy = false;
+  }
 
   // IMU gate: on devices with a gyroscope, "the scene jumped while the
   // device was physically still" means something IN the scene moved (a
@@ -678,6 +716,11 @@
     return { x: nx, y: ny };
   }
 
+  // "Good Features to Track": full-density Shi-Tomasi over the floor region
+  // via integral images of the structure tensor (5x5 windows), 3x3 non-max
+  // suppression, ADAPTIVE threshold (relative to the strongest corner in
+  // frame), bucketed selection for spatial spread — and person/motion
+  // masked pixels are never recruited.
   function detectFeatures(pyr) {
     const img = pyr[0], w = img.w, h = img.h, d = img.data;
     // search inside the floor quad's bbox, generously expanded
@@ -692,23 +735,69 @@
     const x0 = Math.max(6, nx-ex) | 0, x1 = Math.min(w-7, xx+ex) | 0;
     const y0 = Math.max(6, ny-ey) | 0, y1 = Math.min(h-7, xy+ey) | 0;
     detRegion = { x0, y0, x1, y1 };
-    const cand = [];
-    for (let y = y0; y <= y1; y += 2) for (let x = x0; x <= x1; x += 2) {
-      let Sxx = 0, Sxy = 0, Syy = 0;
-      for (let j = -1; j <= 1; j++) for (let i = -1; i <= 1; i++) {
-        const k = (y+j)*w + x+i;
-        const ix = (d[k+1] - d[k-1]) * 0.5, iy = (d[k+w] - d[k-w]) * 0.5;
-        Sxx += ix*ix; Sxy += ix*iy; Syy += iy*iy;
+    const rw = x1 - x0 + 1, rh = y1 - y0 + 1;
+    if (rw < 10 || rh < 10) return [];
+    // integral images of Ix², Iy², IxIy over the padded region
+    const gx0 = Math.max(1, x0 - 3), gy0 = Math.max(1, y0 - 3);
+    const gx1 = Math.min(w - 2, x1 + 3), gy1 = Math.min(h - 2, y1 + 3);
+    const gw = gx1 - gx0 + 1, gh = gy1 - gy0 + 1, giw = gw + 1;
+    const ixx = new Float64Array(giw * (gh + 1));
+    const iyy = new Float64Array(giw * (gh + 1));
+    const ixy = new Float64Array(giw * (gh + 1));
+    for (let y = 0; y < gh; y++) {
+      let rxx = 0, ryy = 0, rxy = 0;
+      for (let x = 0; x < gw; x++) {
+        const k = (gy0 + y) * w + gx0 + x;
+        const gx = (d[k+1] - d[k-1]) * 0.5, gy = (d[k+w] - d[k-w]) * 0.5;
+        rxx += gx*gx; ryy += gy*gy; rxy += gx*gy;
+        const o = (y+1)*giw + x + 1, u = y*giw + x + 1;
+        ixx[o] = ixx[u] + rxx; iyy[o] = iyy[u] + ryy; ixy[o] = ixy[u] + rxy;
       }
-      const score = (Sxx+Syy - Math.sqrt((Sxx-Syy)**2 + 4*Sxy*Sxy)) / 2;
-      if (score > 120) cand.push({ x, y, score });
+    }
+    const box = (ii, bx0, by0, bx1, by1) =>
+      ii[(by1+1)*giw + bx1+1] - ii[by0*giw + bx1+1] - ii[(by1+1)*giw + bx0] + ii[by0*giw + bx0];
+    // score every pixel; masked (person / recently moving) pixels score 0
+    const score = new Float32Array(rw * rh);
+    let maxScore = 0;
+    for (let y = 0; y < rh; y++) for (let x = 0; x < rw; x++) {
+      const px = x0 + x, py = y0 + y, mi = py * w + px;
+      if (actMap && actMap[mi] > 14) continue;
+      if (segMask && segMask[mi]) continue;
+      const bx = px - gx0, by = py - gy0;
+      if (bx < 2 || by < 2 || bx > gw - 3 || by > gh - 3) continue;
+      const Sxx = box(ixx, bx-2, by-2, bx+2, by+2);
+      const Syy = box(iyy, bx-2, by-2, bx+2, by+2);
+      const Sxy = box(ixy, bx-2, by-2, bx+2, by+2);
+      const sc = (Sxx + Syy - Math.sqrt((Sxx - Syy) ** 2 + 4 * Sxy * Sxy)) / 2;
+      score[y * rw + x] = sc;
+      if (sc > maxScore) maxScore = sc;
+    }
+    const thr = Math.max(60, maxScore * 0.015);
+    const cand = [];
+    for (let y = 1; y < rh - 1; y++) for (let x = 1; x < rw - 1; x++) {
+      const sc = score[y*rw + x];
+      if (sc < thr) continue;
+      if (sc < score[(y-1)*rw+x-1] || sc < score[(y-1)*rw+x] || sc < score[(y-1)*rw+x+1] ||
+          sc < score[y*rw+x-1]     ||                           sc < score[y*rw+x+1] ||
+          sc < score[(y+1)*rw+x-1] || sc < score[(y+1)*rw+x] || sc < score[(y+1)*rw+x+1]) continue;
+      cand.push({ x: x0 + x, y: y0 + y, score: sc });
     }
     cand.sort((a, b) => b.score - a.score);
+    // bucketed pick: at most 2 per cell so features span the whole floor
+    const CW = 12, CH = 7;
+    const cellW = Math.max(1, rw / CW), cellH = Math.max(1, rh / CH);
+    const cellTaken = new Map();
     const out = [];
-    for (const c of cand) { // greedy non-max suppression for spread
+    for (const c of cand) {
+      const cell = Math.floor((c.y - y0) / cellH) * CW + Math.floor((c.x - x0) / cellW);
+      const n = cellTaken.get(cell) || 0;
+      if (n >= 2) continue;
       let ok = true;
-      for (const o of out) if ((o.x-c.x)**2 + (o.y-c.y)**2 < 100) { ok = false; break; }
-      if (ok) { out.push({ x: c.x, y: c.y }); if (out.length >= 44) break; }
+      for (const o of out) if ((o.x-c.x)**2 + (o.y-c.y)**2 < 49) { ok = false; break; }
+      if (!ok) continue;
+      cellTaken.set(cell, n + 1);
+      out.push({ x: c.x, y: c.y });
+      if (out.length >= 60) break;
     }
     return out;
   }
@@ -796,6 +885,21 @@
       return;
     }
     grabInto(curPyr);
+    // temporal activity map: remembers which pixels changed recently, so
+    // feature recruitment avoids anything that moves (people, pets, dolls)
+    const c0 = curPyr[0].data;
+    if (!actMap) {
+      actMap = new Float32Array(PW * PH);
+      prevL0 = new Float32Array(PW * PH);
+      prevL0.set(c0);
+    } else {
+      for (let i = 0; i < c0.length; i++) {
+        const dd = Math.abs(c0[i] - prevL0[i]);
+        actMap[i] = Math.max(dd, actMap[i] * 0.9);
+        prevL0[i] = c0[i];
+      }
+    }
+    if (segmenter && procFrame % 24 === 0) updateSegMask(); // ~1Hz person mask
     objTrack(curPyr);
     if (!keyFeats.length) { makeKeyframe(curPyr); return; }
     // match the ORIGINAL keyframe features against the current frame;
@@ -803,6 +907,8 @@
     const pairs = [], pairFeat = [];
     let live = 0;
     for (const f of keyFeats) {
+      // a person standing on this feature's spot? sit it out this frame
+      if (segMask && segMask[(f.ly | 0) * PW + (f.lx | 0)]) { f.ok = false; f.inl = false; continue; }
       const iA = localInvAffine(lastT, f.kx, f.ky);
       const r = lkTrack(keyPyr, curPyr, f.kx, f.ky, f.lx - f.kx, f.ly - f.ky, iA);
       f.ok = !!r; f.inl = false;
@@ -851,7 +957,7 @@
       computeH();
       trackState = "locked"; failCount = 0;
       // the view has moved on from the keyframe: promote this frame before we lose lock
-      if (live < 14) makeKeyframe(curPyr);
+      if (live < Math.max(14, keyFeats.length * 0.25)) makeKeyframe(curPyr);
     } else if (weakWhy) {
       trackState = "lost"; // hold the anchor deliberately; re-anchoring won't help
     } else {
@@ -870,6 +976,7 @@
   function resetTracking() {
     procCanvas = null; keyPyr = null; curPyr = null; keyFeats = [];
     keyCorners = null; Ts = null; trackState = "off"; procFrame = 0; failCount = 0;
+    actMap = null; prevL0 = null; segMask = null;
     resetObject();
   }
 
