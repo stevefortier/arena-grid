@@ -544,6 +544,21 @@
   function loadSegmenter() {
     if (segmenter || segLoading) return segLoading;
     segLoading = (async () => {
+      // a damaged Chrome profile can leave TF.js's IndexedDB cache
+      // corrupted ("IO error … NewWritableFile") — purge it up front
+      try {
+        if (indexedDB.databases) {
+          const dbs = await indexedDB.databases();
+          for (const db of dbs) {
+            if (db.name && /tensorflow/i.test(db.name)) {
+              await new Promise(res => {
+                const rq = indexedDB.deleteDatabase(db.name);
+                rq.onsuccess = rq.onerror = rq.onblocked = res;
+              });
+            }
+          }
+        }
+      } catch (e) {}
       if (!window.tf) await loadScript("https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4/dist/tf.min.js");
       await loadScript("https://cdn.jsdelivr.net/npm/@tensorflow-models/body-segmentation@1/dist/body-segmentation.min.js");
       await tf.ready();
@@ -551,7 +566,8 @@
         bodySegmentation.SupportedModels.MediaPipeSelfieSegmentation,
         { runtime: "tfjs" }
       );
-    })().catch(() => { segmenter = null; }); // no network -> motion mask only
+      console.log("[arena] person mask ready");
+    })().catch(e => { segmenter = null; console.warn("[arena] person mask unavailable:", e); });
     return segLoading;
   }
   async function updateSegMask() {
@@ -875,7 +891,9 @@
     return out;
   }
 
+  let lastKeyAt = 0;
   function makeKeyframe(pyr) {
+    lastKeyAt = procFrame;
     if (!keyPyr) keyPyr = allocPyr();
     for (let L = 0; L < 3; L++) keyPyr[L].data.set(pyr[L].data);
     keyFeats = detectFeatures(keyPyr).map(f => ({ kx: f.x, ky: f.y, lx: f.x, ly: f.y }));
@@ -895,8 +913,8 @@
       procCtx = procCanvas.getContext("2d", { willReadFrequently: true });
       curPyr = allocPyr();
       grabInto(curPyr);
-      makeKeyframe(curPyr);
-      objTrack(curPyr);
+      // no keyframe yet — the warm-up below forms it once the motion
+      // map has enough history to keep people out of the first one
       return;
     }
     grabInto(curPyr);
@@ -918,7 +936,8 @@
     }
     if (segmenter && procFrame % 24 === 0) updateSegMask(); // ~1Hz person mask
     objTrack(curPyr);
-    if (!keyFeats.length) { makeKeyframe(curPyr); return; }
+    // warm-up: the first keyframe waits ~0.5s so the motion map has history
+    if (!keyFeats.length) { if (procFrame >= 16) makeKeyframe(curPyr); return; }
     // match the ORIGINAL keyframe features against the current frame;
     // each feature's last-seen position only seeds the search
     const pairs = [], pairFeat = [];
@@ -975,6 +994,22 @@
       trackState = "locked"; failCount = 0;
       // the view has moved on from the keyframe: promote this frame before we lose lock
       if (live < Math.max(14, keyFeats.length * 0.25)) makeKeyframe(curPyr);
+      // HYGIENE: features sitting on now-masked pixels (someone's face or
+      // body moved under them) poison the anchor — re-form the keyframe
+      // with the masks applied, evicting them. Skipped during camera pans
+      // (global motion), so this can't reintroduce drift.
+      else if (procFrame - lastKeyAt > 45) {
+        let maskedN = 0;
+        for (const f of keyFeats) {
+          const mi = (f.ly | 0) * PW + (f.lx | 0);
+          if ((actMap && actMap[mi] > 12) || (segMask && segMask[mi])) maskedN++;
+        }
+        if (maskedN > keyFeats.length * 0.2) {
+          let actN = 0, actT = 0;
+          for (let i = 0; i < actMap.length; i += 7) { actT++; if (actMap[i] > 12) actN++; }
+          if (actN < actT * 0.4) makeKeyframe(curPyr);
+        }
+      }
     } else if (weakWhy) {
       trackState = "lost"; // hold the anchor deliberately; re-anchoring won't help
     } else {
