@@ -449,9 +449,10 @@
     resetTracking();
     if (!opts || opts.models !== false) {
       // pose model (person mask + human controller) and the per-pixel
-      // segmenter both warm up in the background
+      // segmenter warm up in the background — staggered, so calibration
+      // isn't janky while the heavy downloads and first inferences run
       loadPose().then(() => poseLoop()).catch(() => {});
-      loadSegTask();
+      setTimeout(() => { if (arMode) loadSegTask(); }, 2500);
     }
     document.getElementById("anchor").classList.remove("hidden");
     overlay.classList.add("hidden");
@@ -473,6 +474,7 @@
   });
   document.getElementById("arStart").addEventListener("click", () => {
     arCalibrating = false; arBar.classList.add("hidden");
+    wantReference = true; // the blessed calibration becomes permanent home
     if (testMode === "video") { // staging done — roll the footage
       document.getElementById("vidCtl").classList.add("hidden");
       cam.play().catch(() => {});
@@ -546,7 +548,10 @@
     }
     computeH();
   });
-  addEventListener("pointerup", () => dragIdx = -1);
+  addEventListener("pointerup", () => {
+    if (dragIdx >= 0 && arMode) wantReference = true; // user-blessed corners = new home
+    dragIdx = -1;
+  });
 
   // =====================================================================
   //  VISUAL ANCHOR TRACKING — keeps the arena glued to the real floor.
@@ -601,7 +606,99 @@
       z += Math.abs(prev[y * w + x] - d[y * w + x]); n++;
     }
     const confident = (best / n) < 10 && best < z * 0.8;
-    return confident ? [bx, by] : [0, 0];
+    return [bx, by, confident ? 1 : 0];
+  }
+
+  // =====================================================================
+  //  HOME REFERENCE + RELOCALIZATION — the calibration moment is stored
+  //  permanently; after any tracking loss (or quiet drift), the tracker
+  //  re-finds that exact physical place and snaps back to it. Keyframe
+  //  chains are odometry and drift; this is the absolute ground truth.
+  // =====================================================================
+  let refPyr = null, refFeats = [], refCorners = null, refSpread = 0;
+  let wantReference = false, relocFlash = 0, suspectUntil = 0;
+  function captureReference() {
+    if (!keyPyr || !keyFeats.length) return;
+    if (!refPyr) refPyr = allocPyr();
+    for (let L = 0; L < 3; L++) refPyr[L].data.set(keyPyr[L].data);
+    refFeats = keyFeats.map(f => ({ kx: f.kx, ky: f.ky }));
+    // corners stored in proc coords: stable across window resizes
+    const Mi = m3inv(procToScreenMat());
+    refCorners = keyCorners.map(p => m3pt(Mi, p.x, p.y));
+    let nx = 1e9, ny = 1e9, xx = -1e9, xy = -1e9;
+    for (const f of refFeats) {
+      if (f.kx < nx) nx = f.kx; if (f.ky < ny) ny = f.ky;
+      if (f.kx > xx) xx = f.kx; if (f.ky > xy) xy = f.ky;
+    }
+    refSpread = Math.hypot(xx - nx, xy - ny);
+    wantReference = false;
+  }
+  function relocFitOk(est, nPairs) {
+    if (!est || est.kept.length < 24 || est.kept.length < nPairs * 0.6) return false;
+    // inliers must SPAN the reference region — lookalike-texture false
+    // matches cluster in whatever sliver happens to resemble the ref
+    let nx = 1e9, ny = 1e9, xx = -1e9, xy = -1e9;
+    for (const pr of est.kept) {
+      if (pr[2] < nx) nx = pr[2]; if (pr[3] < ny) ny = pr[3];
+      if (pr[2] > xx) xx = pr[2]; if (pr[3] > xy) xy = pr[3];
+    }
+    return Math.hypot(xx - nx, xy - ny) >= refSpread * 0.45;
+  }
+  function tryRelocalize(cur, minCorrection) {
+    if (!refPyr || !refFeats.length) return false;
+    // coarse pre-alignment reference -> current (unconfident is fine here;
+    // the feature fit below is the verifier)
+    const g = globalShift(refPyr[1].data, cur[1]);
+    const gx = g[0] * 2, gy = g[1] * 2;
+    const pairs = [];
+    for (const f of refFeats) {
+      const r = lkTrack(refPyr, cur, f.kx, f.ky, gx, gy, null);
+      if (r) pairs.push([f.kx, f.ky, r.x, r.y]);
+    }
+    if (testMode) console.log(`[reloc] try pairs ${pairs.length}/${refFeats.length} g ${gx},${gy}`);
+    if (pairs.length < 20 || pairs.length < refFeats.length * 0.4) return false;
+    const est = estimateH(pairs);
+    if (testMode) console.log(`[reloc] est ${est ? est.kept.length + " inl" : "null"}`);
+    if (!relocFitOk(est, pairs.length)) return false;
+    // MANDATORY refinement: warp-compensated re-match seeded by the coarse
+    // fit. A TRUE relocalization converges — the two independent fits
+    // agree. A lookalike-texture false positive is unstable and diverges.
+    const pairs2 = [];
+    for (const f of refFeats) {
+      const p = m3pt(est.T, f.kx, f.ky);
+      if (p.x < 5 || p.y < 5 || p.x > PW - 6 || p.y > PH - 6) continue;
+      const iA = localInvAffine(est.T, f.kx, f.ky);
+      const r = lkTrack(refPyr, cur, f.kx, f.ky, p.x - f.kx, p.y - f.ky, iA);
+      if (r) pairs2.push([f.kx, f.ky, r.x, r.y]);
+    }
+    const est2 = pairs2.length >= 20 ? estimateH(pairs2) : null;
+    if (!relocFitOk(est2, pairs2.length)) return false;
+    let agree = 0;
+    for (const p of refCorners) {
+      const a = m3pt(est.T, p.x, p.y), b = m3pt(est2.T, p.x, p.y);
+      agree += Math.hypot(a.x - b.x, a.y - b.y);
+    }
+    agree /= 4;
+    if (testMode) console.log(`[reloc] refine inl ${est2.kept.length} agree ${agree.toFixed(1)}`);
+    if (agree > 4) return false; // the two fits don't converge: distrust
+    const Mx = procToScreenMat();
+    const home = refCorners.map(p => {
+      const q = m3pt(est2.T, p.x, p.y); // proc -> proc
+      return m3pt(Mx, q.x, q.y);        // proc -> screen
+    });
+    // audit mode: a small disagreement is confirmation, not drift
+    let dis = 0;
+    for (let i = 0; i < 4; i++) dis += Math.hypot(home[i].x - corners[i].x, home[i].y - corners[i].y);
+    dis /= 4;
+    if (testMode) console.log(`[reloc] SNAP dis ${dis.toFixed(1)}px (min ${minCorrection})`);
+    suspectUntil = 0; // home re-verified — trust restored
+    if (dis < minCorrection) return true;
+    // verified: snap to home, exactly
+    corners = home;
+    computeH();
+    makeKeyframe(cur); // fresh working keyframe at the corrected pose
+    relocFlash = 50;
+    return true;
   }
   // exclusion masks for feature recruitment:
   // actMap — per-pixel temporal activity (anything that moved recently)
@@ -1149,6 +1246,8 @@
     prevFitT = null; // frame-delta restarts from the new key basis
     lostAccX = 0; lostAccY = 0;
     failCount = 0;
+    // the first keyframe after a (re)calibration becomes permanent "home"
+    if (!refPyr || wantReference) captureReference();
   }
   function trackFrame() {
     if (!cam.videoWidth || !corners) return;
@@ -1185,7 +1284,7 @@
     let gdx = 0, gdy = 0;
     if (prevSmall) {
       const g = globalShift(prevSmall, curPyr[1]);
-      gdx = g[0] * 2; gdy = g[1] * 2;
+      if (g[2]) { gdx = g[0] * 2; gdy = g[1] * 2; } // only when confident
     } else {
       prevSmall = new Float32Array(curPyr[1].data.length);
     }
@@ -1286,6 +1385,14 @@
       const quietNow = camStep < 3.5; // screen px per processed frame
       if (live < 9) makeKeyframe(curPyr); // about to lose lock entirely
       else if (live < Math.max(14, keyFeats.length * 0.25) && quietNow) makeKeyframe(curPyr);
+      // DRIFT AUDIT: periodically re-verify against home even while
+      // locked — inherited drift (from any past handoff) gets corrected
+      // instead of becoming the new normal. A suspect pose (after an
+      // emergency re-anchor) is audited hard until home is re-verified.
+      else if (procFrame < suspectUntil ? procFrame % 12 === 0
+                                        : (procFrame % 90 === 0 && quietNow)) {
+        tryRelocalize(curPyr, 5);
+      }
       // HYGIENE: features sitting on now-masked pixels (someone's face or
       // body moved under them) poison the anchor — re-form the keyframe
       // with the masks applied, evicting them. Skipped during camera pans
@@ -1324,7 +1431,15 @@
         const nx2 = p.x + lostAccX, ny2 = p.y + lostAccY;
         if (nx2 > 4 && ny2 > 4 && nx2 < PW - 5 && ny2 < PH - 5) { f.lx = nx2; f.ly = ny2; }
       }
-      if (failCount > 20) makeKeyframe(curPyr); // re-anchor at the reckoned pose
+      // first choice: re-find HOME (absolute, no drift); last resort:
+      // re-anchor the working keyframe at the dead-reckoned pose — a
+      // SUSPECT pose, audited aggressively until home is re-verified
+      if (failCount % 6 === 0 && tryRelocalize(curPyr, 0)) {
+        trackState = "locked";
+      } else if (failCount > 35) {
+        makeKeyframe(curPyr);
+        suspectUntil = procFrame + 300;
+      }
     }
     procN++;
     dbgLive = live;
@@ -1332,7 +1447,9 @@
       console.log(`[lost-why] pairs ${pairs.length} est ${!!est} why '${weakWhy}' g ${gdx},${gdy} fails ${failCount}`);
     if (trackState !== "locked") weakFrames++;
     if (anchorPill) {
+      if (relocFlash > 0) relocFlash--;
       anchorPill.textContent =
+        relocFlash > 0 ? "⟲ re-anchored to home" :
         trackState === "locked" ? `⚓ anchored · ${live} pts${segMask ? " · 🙈" : ""}` :
         weakWhy === "texture" ? "⚠ need textured FLOOR in view — I can only see moving things" :
         weakWhy === "scene" ? "⚓ holding — something moved in the view" :
@@ -1345,6 +1462,7 @@
     keyCorners = null; Ts = null; trackState = "off"; procFrame = 0; failCount = 0;
     actMap = null; prevL0 = null; segMask = null;
     frameDelta = null; prevFitT = null; prevSmall = null;
+    refPyr = null; refFeats = []; refCorners = null; relocFlash = 0;
     resetObject();
   }
 
@@ -2021,11 +2139,12 @@
     oc.width = 640; oc.height = 360;
     return { wc, oc, og: oc.getContext("2d"), movers, t: 0, doll: false };
   }
+  let synthJolt = { x: 0, y: 0 }; // S6: teleports the camera far away
   function synthCam(t) { // affine world->video with pan, rotation (±16°), zoom
     const cx = 700, cy = 450;
     const rot = 0.28 * Math.sin(t * 0.45);
     const zm = 0.48 * (1 + 0.10 * Math.sin(t * 0.3));
-    const tx = 40 * Math.sin(t * 0.5), ty = 26 * Math.sin(t * 0.7);
+    const tx = 40 * Math.sin(t * 0.5) + synthJolt.x, ty = 26 * Math.sin(t * 0.7) + synthJolt.y;
     const ca = Math.cos(rot) * zm, sa = Math.sin(rot) * zm;
     return { a: ca, b: -sa, c: sa, d: ca, tx: 320 + tx - (ca*cx - sa*cy), ty: 180 + ty - (sa*cx + ca*cy) };
   }
@@ -2033,6 +2152,8 @@
   const dollWorld = t => ({ x: 700 + 260 * Math.cos(t * 0.8), y: 450 + 150 * Math.sin(t * 0.8) });
   function drawSynth(s, t) {
     const M = synthCam(t), og = s.og;
+    og.setTransform(1, 0, 0, 1, 0, 0);
+    og.fillStyle = "#1a1d20"; og.fillRect(0, 0, 640, 360); // out-of-world ground
     og.setTransform(M.a, M.c, M.b, M.d, M.tx, M.ty);
     og.drawImage(s.wc, 0, 0);
     for (let i = 0; i < s.movers; i++) { // textured "players" crossing the pitch
@@ -2053,6 +2174,7 @@
   }
   async function startSynth(s) {
     testMode = "synth";
+    synthJolt = { x: 0, y: 0 };
     drawSynth(s, 0);
     synthTimer = setInterval(() => { s.t += 1 / 30; drawSynth(s, s.t); }, 33);
     cam.removeAttribute("src");
@@ -2198,6 +2320,30 @@
              pass: cases.every(c => c[1]),
              detail: cases.map(c => `${c[1] ? "✓" : "✗"} ${c[0]}`).join(" · ") };
   }
+  // S6: the user's requirement verbatim — after losing the view entirely,
+  // the board must come back to the SAME physical place, not a new one
+  async function scenarioReloc(name) {
+    const s = makeSynthWorld(0);
+    await startSynth(s);
+    await waitMs(400);
+    await lockOnTruth(s);
+    const e0 = anchorErrorVideoPx(s);
+    synthJolt = { x: 900, y: 420 };   // teleport: view mostly leaves the world
+    await waitMs(2500);
+    synthJolt = { x: 0, y: 0 };       // the camera comes home
+    await waitMs(3500);               // relocalization window
+    const errs = [];
+    for (let i = 0; i < 12; i++) {
+      const e = anchorErrorVideoPx(s);
+      errs.push(e);
+      console.log(`[selftest] S6 sample ${i}: err ${e.toFixed(1)} state ${trackState}`);
+      await waitMs(150);
+    }
+    stopSynth();
+    const mean = errs.reduce((a, b) => a + b, 0) / errs.length;
+    return { name, pass: mean < 8,
+             detail: `baseline ${e0.toFixed(1)}px · after teleport-away-and-back mean ${mean.toFixed(1)}px (<8)` };
+  }
   // S5: the real pipeline + real models on real broadcast footage —
   // the field must stay recruitable (no mask flood, anchor holds)
   async function scenarioFootage(name) {
@@ -2269,6 +2415,7 @@
     // movers cause brief occlusion wobble; thresholds carry real margin
     results.push(await scenarioAnchor("S2 anchor with moving players", 2, 9, 8, 35));
     results.push(await scenarioDoll("S3 doll tracking on moving camera", 8));
+    results.push(await scenarioReloc("S6 relocalization: same physical place after total loss"));
     results.push(await scenarioFootage("S5 real footage: beach soccer anchoring"));
     testMode = null;
     stopAR();
