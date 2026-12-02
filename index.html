@@ -549,7 +549,12 @@
     computeH();
   });
   addEventListener("pointerup", () => {
-    if (dragIdx >= 0 && arMode) wantReference = true; // user-blessed corners = new home
+    if (dragIdx >= 0 && arMode) {
+      // user-blessed corners become the new home IMMEDIATELY — otherwise
+      // the drift audit snaps back to the stale reference mid-setup
+      if (keyPyr && keyFeats.length) captureReference();
+      else wantReference = true;
+    }
     dragIdx = -1;
   });
 
@@ -646,6 +651,7 @@
   }
   function tryRelocalize(cur, minCorrection) {
     if (!refPyr || !refFeats.length) return false;
+    if (dragIdx >= 0) return false; // never fight the user's finger
     // coarse pre-alignment reference -> current (unconfident is fine here;
     // the feature fit below is the verifier)
     const g = globalShift(refPyr[1].data, cur[1]);
