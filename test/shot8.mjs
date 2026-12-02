@@ -10,7 +10,7 @@ const browser = await puppeteer.launch({
 const page = await browser.newPage();
 const [vw, vh] = (process.env.VP || '960,540').split(',').map(Number); await page.setViewport({ width: vw, height: vh });
 page.on("console", m => { const t = m.text(); if (t.includes("S8") || t.includes("[arena]")) console.log("  ·", t); });
-await page.goto("file://" + resolve(here, "..", "index.html") + "?s8", { waitUntil: "load" });
+await page.goto("file://" + resolve(here, "..", "index.html") + "?s8=" + (process.env.ENV8 || "pitch") + "&cam=" + (process.env.CAM8 || "orbit"), { waitUntil: "load" });
 for (let i = 0; i < 4; i++) {
   await new Promise(r => setTimeout(r, 6500));
   await page.screenshot({ path: process.env.OUT + `/s8_${i}.png` });
