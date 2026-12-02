@@ -573,12 +573,12 @@
     return segTaskLoading;
   }
   function applySegmentation(poses) {
-    if (!segTask || !cam.videoWidth || !segMask) return;
+    if (!segTask || !cam.videoWidth || !segMask) return false;
     let res = null;
     try {
       res = segTask.segmentForVideo(cam, performance.now());
       const masks = res && res.confidenceMasks;
-      if (!masks || !masks.length) return;
+      if (!masks || !masks.length) return false;
       const datas = masks.map(m => ({ w: m.width, h: m.height, d: m.getAsFloat32Array() }));
       const samples = [];
       for (const pose of poses) for (const p of pose.keypoints) if (p.score > 0.4) samples.push(p);
@@ -605,10 +605,12 @@
           const mx = ((x / PW) * m.w) | 0;
           let v = m.d[my * m.w + mx];
           if (segFlip) v = 1 - v;
-          if (v > 0.5) segMask[y * PW + x] = 1;
+          if (v > 0.4) segMask[y * PW + x] = 1;
         }
       }
+      return true;
     } catch (e) {
+      return false;
     } finally {
       if (res && res.close) try { res.close(); } catch (e) {}
     }
@@ -621,11 +623,16 @@
     for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++)
       if ((x - cx) ** 2 + (y - cy) ** 2 <= r2) mask[y * PW + x] = 1;
   }
+  let ankleViz = [];
   function buildPersonMask(poses) {
     if (!PH || !cam.videoWidth) return;
     if (!segMask) segMask = new Uint8Array(PW * PH);
     segMask.fill(0);
     const k = PW / cam.videoWidth;
+    // per-pixel SEGMENTATION is the body-exclusion authority when it's
+    // running; skeleton capsules are only the fallback (with sane caps)
+    const segApplied = applySegmentation(poses);
+    ankleViz = [];
     for (const pose of poses) {
       const kp = pose.keypoints;
       const pts = kp.filter(p => p.score > 0.25);
@@ -635,36 +642,46 @@
         if (p.x < nx) nx = p.x; if (p.x > xx) xx = p.x;
         if (p.y < ny) ny = p.y; if (p.y > xy) xy = p.y;
       }
-      const rad = Math.max(4, Math.max(xx - nx, xy - ny) * k * 0.22);
-      for (const p of pts) stampDisc(segMask, p.x * k, p.y * k, rad);
-      for (const [a, b] of POSE_EDGES) {
-        const pa = kp[a], pb = kp[b];
-        if (!pa || !pb || pa.score < 0.25 || pb.score < 0.25) continue;
-        const steps = Math.ceil(Math.hypot(pb.x - pa.x, pb.y - pa.y) * k / (rad * 0.7)) + 1;
-        for (let s = 0; s <= steps; s++)
-          stampDisc(segMask, (pa.x + (pb.x - pa.x) * s / steps) * k, (pa.y + (pb.y - pa.y) * s / steps) * k, rad);
-      }
-      // the head is bigger than its five keypoints: one proper disc over
-      // the face cluster, extended up along shoulders->nose to cover hair
-      const face = [0, 1, 2, 3, 4].map(i => kp[i]).filter(p => p && p.score > 0.25);
-      if (face.length) {
-        let fx = 0, fy = 0;
-        for (const p of face) { fx += p.x; fy += p.y; }
-        fx = fx / face.length * k; fy = fy / face.length * k;
-        let ux = 0, uy = -1;
-        const ls = kp[5], rs = kp[6];
-        if (ls && rs && ls.score > 0.25 && rs.score > 0.25) {
-          const sx = (ls.x + rs.x) / 2 * k, sy = (ls.y + rs.y) / 2 * k;
-          const dn = Math.hypot(fx - sx, fy - sy) || 1;
-          ux = (fx - sx) / dn; uy = (fy - sy) / dn;
+      const rad = Math.min(9, Math.max(4, Math.max(xx - nx, xy - ny) * k * 0.2));
+      if (!segApplied) {
+        for (const p of pts) stampDisc(segMask, p.x * k, p.y * k, rad);
+        for (const [a, b] of POSE_EDGES) {
+          const pa = kp[a], pb = kp[b];
+          if (!pa || !pb || pa.score < 0.25 || pb.score < 0.25) continue;
+          const steps = Math.ceil(Math.hypot(pb.x - pa.x, pb.y - pa.y) * k / (rad * 0.7)) + 1;
+          for (let s = 0; s <= steps; s++)
+            stampDisc(segMask, (pa.x + (pb.x - pa.x) * s / steps) * k, (pa.y + (pb.y - pa.y) * s / steps) * k, rad);
         }
-        const hr = rad * 2.0;
-        stampDisc(segMask, fx, fy, hr);
-        stampDisc(segMask, fx + ux * hr * 0.9, fy + uy * hr * 0.9, hr * 0.9);
+        // head disc over the face cluster, capped so a seated pose can't balloon it
+        const face = [0, 1, 2, 3, 4].map(i => kp[i]).filter(p => p && p.score > 0.25);
+        if (face.length) {
+          let fx = 0, fy = 0;
+          for (const p of face) { fx += p.x; fy += p.y; }
+          fx = fx / face.length * k; fy = fy / face.length * k;
+          let ux = 0, uy = -1;
+          const ls = kp[5], rs = kp[6];
+          if (ls && rs && ls.score > 0.25 && rs.score > 0.25) {
+            const sx = (ls.x + rs.x) / 2 * k, sy = (ls.y + rs.y) / 2 * k;
+            const dn = Math.hypot(fx - sx, fy - sy) || 1;
+            ux = (fx - sx) / dn; uy = (fy - sy) / dn;
+          }
+          const hr = Math.min(12, rad * 1.8);
+          stampDisc(segMask, fx, fy, hr);
+          stampDisc(segMask, fx + ux * hr * 0.8, fy + uy * hr * 0.8, hr * 0.85);
+        }
+      } else {
+        // selfie segmenters often miss feet — patch small discs at the ankles
+        for (const i of [15, 16]) {
+          const p = kp[i];
+          if (p && p.score > 0.25) stampDisc(segMask, p.x * k, p.y * k, Math.min(rad, 6));
+        }
+      }
+      // the feet stay visible regardless: they're the player's position
+      for (const i of [15, 16]) {
+        const p = kp[i];
+        if (p && p.score > 0.25) ankleViz.push(videoToScreen(p.x, p.y));
       }
     }
-    // per-pixel segmentation (when available) refines the capsules
-    applySegmentation(poses);
     // red silhouette overlay, drawn during calibration
     if (!maskCanvas) {
       maskCanvas = document.createElement("canvas");
@@ -2445,6 +2462,17 @@
       ctx.globalAlpha = arCalibrating ? 1 : 0.55;
       ctx.drawImage(maskCanvas, (innerWidth - vw * sc) / 2, (innerHeight - vh * sc) / 2, vw * sc, vh * sc);
       ctx.globalAlpha = 1;
+    }
+
+    // detected feet: cyan markers at every tracked person's ankles
+    if (arMode && ankleViz.length && net.role !== "joiner") {
+      for (const ap of ankleViz) {
+        ctx.strokeStyle = "rgba(94,200,229,0.95)";
+        ctx.lineWidth = 2;
+        ctx.beginPath(); ctx.arc(ap.x, ap.y, 8, 0, 7); ctx.stroke();
+        ctx.fillStyle = "rgba(94,200,229,0.5)";
+        ctx.beginPath(); ctx.arc(ap.x, ap.y, 3, 0, 7); ctx.fill();
+      }
     }
 
     // tracked-controller reticles (dolls and/or person)
