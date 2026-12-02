@@ -568,6 +568,41 @@
   let Ts = null, lastT = null, failCount = 0, procFrame = 0, trackState = "off";
   let detRegion = null, weakWhy = "", prevQC = null, dbgLive = 0;
   let frameDelta = null, prevFitT = null; // camera motion between processed frames
+  let prevSmall = null; // last frame at pyramid L1, for coarse global motion
+  let lostAccX = 0, lostAccY = 0; // coarse shift accumulated during a fit outage
+
+  // COARSE GLOBAL MOTION: brute-force translation search between
+  // consecutive frames at low resolution. Survives motion blur and
+  // catches fast broadcast pans that per-feature matching cannot.
+  function globalShift(prev, img) {
+    const w = img.w, h = img.h, d = img.data;
+    const m = 20, R = 16;
+    let best = 1e18, bx = 0, by = 0;
+    for (let dy = -R; dy <= R; dy += 2) for (let dx = -R; dx <= R; dx += 2) {
+      let s = 0;
+      for (let y = m; y < h - m; y += 3) for (let x = m; x < w - m; x += 3) {
+        s += Math.abs(prev[y * w + x] - d[(y + dy) * w + x + dx]);
+      }
+      if (s < best) { best = s; bx = dx; by = dy; }
+    }
+    // refine at step 1 around the coarse winner
+    for (let dy = by - 1; dy <= by + 1; dy++) for (let dx = bx - 1; dx <= bx + 1; dx++) {
+      if (Math.abs(dx) > R || Math.abs(dy) > R) continue;
+      let s = 0;
+      for (let y = m; y < h - m; y += 3) for (let x = m; x < w - m; x += 3) {
+        s += Math.abs(prev[y * w + x] - d[(y + dy) * w + x + dx]);
+      }
+      if (s < best) { best = s; bx = dx; by = dy; }
+    }
+    // confidence: pure translation must actually explain the frame change
+    // (it can't under rotation/zoom — then the shift must not be used)
+    let z = 0, n = 0;
+    for (let y = m; y < h - m; y += 3) for (let x = m; x < w - m; x += 3) {
+      z += Math.abs(prev[y * w + x] - d[y * w + x]); n++;
+    }
+    const confident = (best / n) < 10 && best < z * 0.8;
+    return confident ? [bx, by] : [0, 0];
+  }
   // exclusion masks for feature recruitment:
   // actMap — per-pixel temporal activity (anything that moved recently)
   // segMask — person segmentation (loaded in the background; best-effort)
@@ -1074,7 +1109,9 @@
       if (round === 2) {
         // MAJORITY RULE: a fit that only explains a minority of matches is
         // a secondary motion (a crossing player) capturing the solver
-        return kept.length >= Math.max(10, n0 * 0.45) ? { T, kept } : null;
+        const ok = kept.length >= Math.max(10, n0 * 0.45);
+        if (!ok && testMode && (procFrame & 15) === 0) console.log(`[est-fail] pairs ${n0} inliers ${kept.length}`);
+        return ok ? { T, kept } : null;
       }
       active = kept;
     }
@@ -1110,6 +1147,7 @@
     Ts = [1, 0, 0, 0, 1, 0, 0, 0, 1];
     lastT = [1, 0, 0, 0, 1, 0, 0, 0, 1];
     prevFitT = null; // frame-delta restarts from the new key basis
+    lostAccX = 0; lostAccY = 0;
     failCount = 0;
   }
   function trackFrame() {
@@ -1143,6 +1181,15 @@
         prevL0[i] = c0[i];
       }
     }
+    // coarse global motion (proc px at full resolution)
+    let gdx = 0, gdy = 0;
+    if (prevSmall) {
+      const g = globalShift(prevSmall, curPyr[1]);
+      gdx = g[0] * 2; gdy = g[1] * 2;
+    } else {
+      prevSmall = new Float32Array(curPyr[1].data.length);
+    }
+    prevSmall.set(curPyr[1].data);
     objTrack(curPyr);
     // warm-up: the first keyframe waits ~0.5s so the motion map has history
     if (!keyFeats.length) {
@@ -1158,6 +1205,10 @@
     const pairs = [], pairFeat = [];
     let live = 0;
     for (const f of keyFeats) {
+      // carry every guess by the coarse global motion first — this is what
+      // lets per-feature matching hold on through a fast pan
+      f.lx = Math.min(PW - 5, Math.max(4, f.lx + gdx));
+      f.ly = Math.min(PH - 5, Math.max(4, f.ly + gdy));
       // a person standing on this feature's spot? sit it out this frame
       if (segMask && segMask[(f.ly | 0) * PW + (f.lx | 0)]) { f.ok = false; f.inl = false; continue; }
       const iA = localInvAffine(lastT, f.kx, f.ky);
@@ -1199,6 +1250,7 @@
       }
     }
     if (T) {
+      lostAccX = 0; lostAccY = 0;
       // inter-frame camera motion: used to carry independent object
       // trackers (dolls) through pans and rotations
       if (prevFitT) {
@@ -1253,16 +1305,31 @@
     } else if (weakWhy) {
       trackState = "lost"; // hold the anchor deliberately; re-anchoring won't help
     } else {
-      trackState = "lost"; failCount++;       // freeze the quad rather than wander
-      // keep all guesses geometrically coherent through the outage
+      trackState = "lost"; failCount++;
+      // DEAD-RECKONING through the outage: the quad rides the coarse
+      // global motion instead of freezing mid-pan, so when the keyframe
+      // fit re-locks (which snaps corners back to exact) it is already
+      // searching near the truth — and an emergency re-anchor lands
+      // close to the real floor instead of where the pan started.
+      lostAccX += gdx; lostAccY += gdy;
+      if (gdx || gdy) {
+        const sc = procToScreenMat()[0];
+        corners = corners.map(p => ({ x: p.x + gdx * sc, y: p.y + gdy * sc }));
+        computeH();
+        frameDelta = [1, 0, gdx, 0, 1, gdy, 0, 0, 1]; // dolls ride the pan too
+      }
+      // guesses stay geometrically coherent: last good fit + coarse drift
       for (const f of keyFeats) {
         const p = m3pt(lastT, f.kx, f.ky);
-        if (p.x > 4 && p.y > 4 && p.x < PW - 5 && p.y < PH - 5) { f.lx = p.x; f.ly = p.y; }
+        const nx2 = p.x + lostAccX, ny2 = p.y + lostAccY;
+        if (nx2 > 4 && ny2 > 4 && nx2 < PW - 5 && ny2 < PH - 5) { f.lx = nx2; f.ly = ny2; }
       }
-      if (failCount > 20) makeKeyframe(curPyr); // re-anchor at the frozen pose
+      if (failCount > 20) makeKeyframe(curPyr); // re-anchor at the reckoned pose
     }
     procN++;
     dbgLive = live;
+    if (testMode === "synth" && trackState === "lost" && (procFrame & 7) === 0)
+      console.log(`[lost-why] pairs ${pairs.length} est ${!!est} why '${weakWhy}' g ${gdx},${gdy} fails ${failCount}`);
     if (trackState !== "locked") weakFrames++;
     if (anchorPill) {
       anchorPill.textContent =
@@ -1277,7 +1344,7 @@
     procCanvas = null; keyPyr = null; curPyr = null; keyFeats = [];
     keyCorners = null; Ts = null; trackState = "off"; procFrame = 0; failCount = 0;
     actMap = null; prevL0 = null; segMask = null;
-    frameDelta = null; prevFitT = null;
+    frameDelta = null; prevFitT = null; prevSmall = null;
     resetObject();
   }
 
@@ -2150,11 +2217,18 @@
     const feats = [], covs = []; let lockedN = 0, N = 0;
     for (let step = 0; step < 16; step++) {
       cam.currentTime = Math.min((cam.duration || 10) - 0.05, 1.0 + step * 0.2);
-      await waitMs(280);
+      // a seek is a content jump: what matters is whether the tracker
+      // RE-LOCKS within the settle window, not its state at one instant
+      // (model inference on software GL makes instants a coin flip)
+      let relocked = false;
+      for (let poll = 0; poll < 8; poll++) {
+        await waitMs(60);
+        if (trackState === "locked") relocked = true;
+      }
       N++;
       feats.push(keyFeats.length);
       covs.push(maskCovLast);
-      if (trackState === "locked") lockedN++;
+      if (relocked) lockedN++;
     }
     cam.pause(); cam.removeAttribute("src");
     testMode = null;

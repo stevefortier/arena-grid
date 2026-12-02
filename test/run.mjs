@@ -9,18 +9,27 @@ const page_url = "file://" + resolve(here, "..", "index.html") + "?selftest";
 const chrome = process.env.CHROME ||
   "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
 
+// explicit temp profile so we can guarantee cleanup (repeated headless
+// runs otherwise accumulate gigabytes of orphaned Chrome profiles)
+import { mkdtempSync, rmSync } from "fs";
+import { tmpdir } from "os";
+const profileDir = mkdtempSync(resolve(tmpdir(), "arena-selftest-"));
 const browser = await puppeteer.launch({
   executablePath: chrome,
   headless: "new",
+  userDataDir: profileDir,
   args: ["--mute-audio", "--autoplay-policy=no-user-gesture-required",
          "--use-angle=swiftshader", "--window-size=1280,720"],
 });
+const cleanup = () => { try { rmSync(profileDir, { recursive: true, force: true }); } catch (e) {} };
+process.on("exit", cleanup);
 const page = await browser.newPage();
 await page.setViewport({ width: 1280, height: 720 });
 page.on("console", m => {
   const t = m.text();
-  if (t.includes("[selftest]") || t.includes("[arena]")) console.log("  ·", t);
+  if (t.includes("[selftest]") || t.includes("[arena]") || t.includes("[est-") || t.includes("[lost-")) console.log("  ·", t);
 });
+page.on("pageerror", e => console.log("  ! pageerror:", String(e).slice(0, 300)));
 await page.goto(page_url, { waitUntil: "load" });
 
 let results = null;
