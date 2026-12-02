@@ -2965,8 +2965,9 @@
       easeW(u.act.run, wRun, dt);
       u.act.run.timeScale = 0.85 + 0.35 * Math.min(2, spd / 3);
       u.mixer.update(dt);
-      // screen heading -> model yaw (screen +y is "toward camera")
-      u.inner.rotation.y = Math.PI / 2 - (a.face || 0);
+      // screen heading -> model yaw (screen +y is "toward camera";
+      // the soldier model faces -Z, hence the extra half-turn)
+      u.inner.rotation.y = Math.PI * 1.5 - (a.face || 0);
       const c = a.alive ? 0 : a.collapse;
       u.inner.rotation.x = -c * Math.PI * 0.45; // collapse to the ground
       u.group.position.y = -c * 0.12;
