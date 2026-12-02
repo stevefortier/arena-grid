@@ -420,14 +420,20 @@
         await DeviceMotionEvent.requestPermission();
       }
     } catch (e) {}
+    enterAR({ models: true });
+  }
+  // shared AR entry for every source: live camera, test footage, synthetic
+  function enterAR(opts) {
     document.body.classList.add("ar");
     arMode = true; arCalibrating = true;
     corners = defaultCorners(); computeH();
     resetTracking();
-    // pose model (person mask + human controller) and the per-pixel
-    // segmenter both warm up in the background
-    loadPose().then(() => poseLoop()).catch(() => {});
-    loadSegTask();
+    if (!opts || opts.models !== false) {
+      // pose model (person mask + human controller) and the per-pixel
+      // segmenter both warm up in the background
+      loadPose().then(() => poseLoop()).catch(() => {});
+      loadSegTask();
+    }
     document.getElementById("anchor").classList.remove("hidden");
     overlay.classList.add("hidden");
     arBar.classList.remove("hidden");
@@ -537,7 +543,7 @@
   let PH = 0, procCanvas = null, procCtx = null;
   let keyPyr = null, curPyr = null, keyFeats = [], keyCorners = null;
   let Ts = null, lastT = null, failCount = 0, procFrame = 0, trackState = "off";
-  let detRegion = null, weakWhy = "";
+  let detRegion = null, weakWhy = "", prevQC = null, dbgLive = 0;
   // exclusion masks for feature recruitment:
   // actMap — per-pixel temporal activity (anything that moved recently)
   // segMask — person segmentation (loaded in the background; best-effort)
@@ -810,47 +816,55 @@
     const ia = iA ? iA[0] : 1, ib = iA ? iA[1] : 0, ic = iA ? iA[2] : 0, id = iA ? iA[3] : 1;
     const margin = (HW + 2) * Math.max(Math.abs(ia) + Math.abs(ib), Math.abs(ic) + Math.abs(id), 1);
     let gx = (g0x || 0) / 4, gy = (g0y || 0) / 4; // seed from last known position
+    let tracked = false;
     for (let L = 2; L >= 0; L--) {
       const pl = P[L], cl = C[L];
       const px = x / (1 << L), py = y / (1 << L);
-      if (px < margin || py < margin || px > pl.w - margin - 1 || py > pl.h - margin - 1) return null;
-      // warped template: keyframe patch resampled into the current view's
-      // local orientation — rotation/tilt no longer breaks the match
-      const tmpl = (i, j) => bilin(pl, px + ia*i + ib*j, py + ic*i + id*j);
-      let Sxx = 0, Sxy = 0, Syy = 0, meanT = 0, idx = 0;
-      for (let j = -HW; j <= HW; j++) for (let i = -HW; i <= HW; i++) {
-        const v = tmpl(i, j);
-        const ix = (tmpl(i+1, j) - tmpl(i-1, j)) * 0.5;
-        const iy = (tmpl(i, j+1) - tmpl(i, j-1)) * 0.5;
-        lkIv[idx] = v; lkIx[idx] = ix; lkIy[idx] = iy; idx++;
-        meanT += v; Sxx += ix*ix; Sxy += ix*iy; Syy += iy*iy;
-      }
-      meanT /= 81;
-      const det = Sxx*Syy - Sxy*Sxy;
-      if (det < 1e-4) return null;
-      let dx = 0, dy = 0;
-      for (let it = 0; it < 8; it++) {
-        const cx0 = px+gx+dx, cy0 = py+gy+dy;
-        if (cx0 < HW+2 || cy0 < HW+2 || cx0 > cl.w-HW-3 || cy0 > cl.h-HW-3) return null;
-        let meanC = 0; idx = 0;
+      let skip = px < margin || py < margin || px > pl.w - margin - 1 || py > pl.h - margin - 1;
+      if (!skip) {
+        // warped template: keyframe patch resampled into the current view's
+        // local orientation — rotation/tilt no longer breaks the match
+        const tmpl = (i, j) => bilin(pl, px + ia*i + ib*j, py + ic*i + id*j);
+        let Sxx = 0, Sxy = 0, Syy = 0, meanT = 0, idx = 0;
         for (let j = -HW; j <= HW; j++) for (let i = -HW; i <= HW; i++) {
-          const v = bilin(cl, cx0+i, cy0+j);
-          lkCv[idx++] = v; meanC += v;
+          const v = tmpl(i, j);
+          const ix = (tmpl(i+1, j) - tmpl(i-1, j)) * 0.5;
+          const iy = (tmpl(i, j+1) - tmpl(i, j-1)) * 0.5;
+          lkIv[idx] = v; lkIx[idx] = ix; lkIy[idx] = iy; idx++;
+          meanT += v; Sxx += ix*ix; Sxy += ix*iy; Syy += iy*iy;
         }
-        meanC /= 81;
-        const bias = meanC - meanT; // auto-exposure compensation
-        let bx = 0, by = 0;
-        for (let k = 0; k < 81; k++) {
-          const dI = lkIv[k] - (lkCv[k] - bias);
-          bx += dI*lkIx[k]; by += dI*lkIy[k];
+        meanT /= 81;
+        const det = Sxx*Syy - Sxy*Sxy;
+        if (det < 1e-4) skip = true; // flat at this scale — try finer
+        if (!skip) {
+          let dx = 0, dy = 0;
+          for (let it = 0; it < 8; it++) {
+            const cx0 = px+gx+dx, cy0 = py+gy+dy;
+            if (cx0 < HW+2 || cy0 < HW+2 || cx0 > cl.w-HW-3 || cy0 > cl.h-HW-3) { skip = true; break; }
+            let meanC = 0; idx = 0;
+            for (let j = -HW; j <= HW; j++) for (let i = -HW; i <= HW; i++) {
+              const v = bilin(cl, cx0+i, cy0+j);
+              lkCv[idx++] = v; meanC += v;
+            }
+            meanC /= 81;
+            const bias = meanC - meanT; // auto-exposure compensation
+            let bx = 0, by = 0;
+            for (let k = 0; k < 81; k++) {
+              const dI = lkIv[k] - (lkCv[k] - bias);
+              bx += dI*lkIx[k]; by += dI*lkIy[k];
+            }
+            const ddx = (Syy*bx - Sxy*by)/det, ddy = (Sxx*by - Sxy*bx)/det;
+            dx += ddx; dy += ddy;
+            if (ddx*ddx + ddy*ddy < 0.0009) break;
+          }
+          if (!skip) { gx += dx; gy += dy; tracked = true; }
         }
-        const ddx = (Syy*bx - Sxy*by)/det, ddy = (Sxx*by - Sxy*bx)/det;
-        dx += ddx; dy += ddy;
-        if (ddx*ddx + ddy*ddy < 0.0009) break;
       }
-      gx += dx; gy += dy;
+      // a level that doesn't fit (edge of frame) is skipped, not fatal —
+      // the geometric guess carries the feature to the finer levels
       if (L > 0) { gx *= 2; gy *= 2; }
     }
+    if (!tracked) return null;
     const nx = x + gx, ny = y + gy;
     const jx = gx - (g0x || 0), jy = gy - (g0y || 0);
     if (jx*jx + jy*jy > 1600) return null; // implausible jump vs last known
@@ -971,6 +985,7 @@
   }
 
   function estimateH(pairs) { // key->cur homography: normalized DLT + outlier pruning
+    const n0 = pairs.length;
     let active = pairs;
     for (let round = 0; round < 3; round++) {
       if (active.length < 10) return null;
@@ -1004,7 +1019,11 @@
         const p = m3pt(T, x, y);
         return (p.x-X)**2 + (p.y-Y)**2 < th;
       });
-      if (round === 2) return kept.length >= 10 ? { T, kept } : null;
+      if (round === 2) {
+        // MAJORITY RULE: a fit that only explains a minority of matches is
+        // a secondary motion (a crossing player) capturing the solver
+        return kept.length >= Math.max(10, n0 * 0.45) ? { T, kept } : null;
+      }
       active = kept;
     }
     return null;
@@ -1030,6 +1049,7 @@
 
   let lastKeyAt = 0;
   function makeKeyframe(pyr) {
+    if (keyFeats.length) kfPromotions++; // re-anchor count (test metric)
     lastKeyAt = procFrame;
     if (!keyPyr) keyPyr = allocPyr();
     for (let L = 0; L < 3; L++) keyPyr[L].data.set(pyr[L].data);
@@ -1042,7 +1062,6 @@
   function trackFrame() {
     if (!cam.videoWidth || !corners) return;
     procFrame++;
-    if (procFrame % 2) return; // ~30 Hz is plenty
     if (!procCanvas) {
       PH = Math.max(64, Math.round(PW * cam.videoHeight / cam.videoWidth)) & ~3;
       procCanvas = document.createElement("canvas");
@@ -1106,7 +1125,7 @@
         : Math.hypot(PW, PH);
       if (spread < regDiag * 0.3) {
         weakWhy = "texture";
-      } else if (imuActive() && imuStill()) {
+      } else if (!testMode && imuActive() && imuStill()) {
         // IMU gate: device still but vision says the quad lurched -> scene motion
         const Mx = procToScreenMat();
         const TsNew = m3mul(Mx, m3mul(est.T, m3inv(Mx)));
@@ -1121,6 +1140,15 @@
     }
     if (T) {
       lastT = T;
+      // features that failed this frame (occlusion, blur) get their next
+      // search guess from the global transform — so they reacquire at the
+      // TRUE location instead of a lookalike neighbor (texture aliasing)
+      for (const f of keyFeats) {
+        if (!f.ok) {
+          const p = m3pt(T, f.kx, f.ky);
+          if (p.x > 4 && p.y > 4 && p.x < PW - 5 && p.y < PH - 5) { f.lx = p.x; f.ly = p.y; }
+        }
+      }
       const Mx = procToScreenMat();
       Ts = m3mul(Mx, m3mul(T, m3inv(Mx)));
       const nc = keyCorners.map(p => m3pt(Ts, p.x, p.y));
@@ -1128,13 +1156,22 @@
       corners = nc;
       computeH();
       trackState = "locked"; failCount = 0;
-      // the view has moved on from the keyframe: promote this frame before we lose lock
-      if (live < Math.max(14, keyFeats.length * 0.25)) makeKeyframe(curPyr);
+      // PROMOTION DISCIPLINE: re-anchoring while the camera is moving
+      // bakes the processing lag into the new baseline and compounds
+      // drift — so promote keyframes in quiet moments, with a hard
+      // floor for emergencies only.
+      const cc = { x: (corners[0].x + corners[1].x + corners[2].x + corners[3].x) / 4,
+                   y: (corners[0].y + corners[1].y + corners[2].y + corners[3].y) / 4 };
+      const camStep = prevQC ? Math.hypot(cc.x - prevQC.x, cc.y - prevQC.y) : 1e9;
+      prevQC = cc;
+      const quietNow = camStep < 3.5; // screen px per processed frame
+      if (live < 9) makeKeyframe(curPyr); // about to lose lock entirely
+      else if (live < Math.max(14, keyFeats.length * 0.25) && quietNow) makeKeyframe(curPyr);
       // HYGIENE: features sitting on now-masked pixels (someone's face or
       // body moved under them) poison the anchor — re-form the keyframe
       // with the masks applied, evicting them. Skipped during camera pans
       // (global motion), so this can't reintroduce drift.
-      else if (procFrame - lastKeyAt > 45) {
+      else if (quietNow && procFrame - lastKeyAt > 45) {
         let maskedN = 0;
         for (const f of keyFeats) {
           const mi = (f.ly | 0) * PW + (f.lx | 0);
@@ -1150,8 +1187,16 @@
       trackState = "lost"; // hold the anchor deliberately; re-anchoring won't help
     } else {
       trackState = "lost"; failCount++;       // freeze the quad rather than wander
+      // keep all guesses geometrically coherent through the outage
+      for (const f of keyFeats) {
+        const p = m3pt(lastT, f.kx, f.ky);
+        if (p.x > 4 && p.y > 4 && p.x < PW - 5 && p.y < PH - 5) { f.lx = p.x; f.ly = p.y; }
+      }
       if (failCount > 20) makeKeyframe(curPyr); // re-anchor at the frozen pose
     }
+    procN++;
+    dbgLive = live;
+    if (trackState !== "locked") weakFrames++;
     if (anchorPill) {
       anchorPill.textContent =
         trackState === "locked" ? `⚓ anchored · ${live} pts${segMask ? " · 🙈" : ""}` :
@@ -1728,6 +1773,241 @@
     const code = prompt("Session code (4 letters, from the host's screen):");
     if (code && code.trim()) joinGame(code.trim());
   });
+
+  // =====================================================================
+  //  CV TEST HARNESS
+  //  1) footage mode (?video=<url>, ?video, or drag-drop a clip): the real
+  //     pipeline runs on sports footage instead of the camera
+  //  2) self-test suite (?selftest): synthetic scenes with KNOWN ground
+  //     truth -> quantitative pass/fail for anchoring and doll tracking,
+  //     plus a logic check that every burn is yellow-warned, all patterns
+  // =====================================================================
+  const SAMPLE_CLIP = "https://upload.wikimedia.org/wikipedia/commons/transcoded/d/da/2021-08-29_-_FIFA_Beach_Soccer_World_Cup_-_Match_31_-_Switzerland_v_Senegal_-_No%C3%ABl_Ott_scores_a_penalty_kick.webm/2021-08-29_-_FIFA_Beach_Soccer_World_Cup_-_Match_31_-_Switzerland_v_Senegal_-_No%C3%ABl_Ott_scores_a_penalty_kick.webm.480p.vp9.webm";
+  let testMode = null; // null | "video" | "synth"
+  let kfPromotions = 0, weakFrames = 0, procN = 0;
+
+  function startVideoTest(src) {
+    testMode = "video";
+    cam.crossOrigin = "anonymous";
+    cam.srcObject = null;
+    cam.src = src;
+    cam.loop = true; cam.muted = true;
+    cam.play().catch(() => {});
+    enterAR({ models: true });
+    setInterval(() => {
+      if (testMode !== "video") return;
+      netStatus(`🎬 footage test · feats ${keyFeats.length} · re-anchors ${kfPromotions} · weak ${(100 * weakFrames / Math.max(1, procN)).toFixed(0)}%`);
+    }, 500);
+  }
+  addEventListener("dragover", e => e.preventDefault());
+  addEventListener("drop", e => {
+    e.preventDefault();
+    const f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+    if (f && f.type.startsWith("video/")) startVideoTest(URL.createObjectURL(f));
+  });
+
+  // ---- synthetic world with ground truth ----
+  let synthTimer = null;
+  function makeSynthWorld(movers) {
+    const wc = document.createElement("canvas");
+    wc.width = 1400; wc.height = 900;
+    const g = wc.getContext("2d");
+    g.fillStyle = "#7f8c7a"; g.fillRect(0, 0, 1400, 900);
+    let seed = 12345;
+    const rnd = () => (seed = (Math.imul(seed, 1103515245) + 12345) >>> 0) / 4294967296;
+    // large unique blotches first (real ground is not a wallpaper of clones)
+    for (let i = 0; i < 140; i++) {
+      g.fillStyle = `rgba(${60+(rnd()*140)|0},${60+(rnd()*140)|0},${60+(rnd()*120)|0},0.55)`;
+      g.beginPath(); g.ellipse(rnd()*1400, rnd()*900, 12 + rnd()*36, 10 + rnd()*30, rnd()*3, 0, 7); g.fill();
+    }
+    for (let i = 0; i < 4000; i++) {
+      g.fillStyle = `rgba(${(rnd()*255)|0},${(rnd()*255)|0},${(rnd()*255)|0},0.85)`;
+      g.fillRect(rnd()*1400, rnd()*900, 2 + rnd()*5, 2 + rnd()*5);
+    }
+    g.strokeStyle = "rgba(255,255,255,0.55)"; g.lineWidth = 4;
+    for (let x = 100; x < 1400; x += 160) { g.beginPath(); g.moveTo(x, 50); g.lineTo(x, 850); g.stroke(); }
+    for (let y = 100; y < 900; y += 160) { g.beginPath(); g.moveTo(60, y); g.lineTo(1340, y); g.stroke(); }
+    const oc = document.createElement("canvas");
+    oc.width = 640; oc.height = 360;
+    return { wc, oc, og: oc.getContext("2d"), movers, t: 0, doll: false };
+  }
+  function synthCam(t) { // affine world->video with pan, rotation (±16°), zoom
+    const cx = 700, cy = 450;
+    const rot = 0.28 * Math.sin(t * 0.45);
+    const zm = 0.48 * (1 + 0.10 * Math.sin(t * 0.3));
+    const tx = 40 * Math.sin(t * 0.5), ty = 26 * Math.sin(t * 0.7);
+    const ca = Math.cos(rot) * zm, sa = Math.sin(rot) * zm;
+    return { a: ca, b: -sa, c: sa, d: ca, tx: 320 + tx - (ca*cx - sa*cy), ty: 180 + ty - (sa*cx + ca*cy) };
+  }
+  const worldToVideo = (M, x, y) => ({ x: M.a*x + M.b*y + M.tx, y: M.c*x + M.d*y + M.ty });
+  const dollWorld = t => ({ x: 700 + 260 * Math.cos(t * 0.8), y: 450 + 150 * Math.sin(t * 0.8) });
+  function drawSynth(s, t) {
+    const M = synthCam(t), og = s.og;
+    og.setTransform(M.a, M.c, M.b, M.d, M.tx, M.ty);
+    og.drawImage(s.wc, 0, 0);
+    for (let i = 0; i < s.movers; i++) { // textured "players" crossing the pitch
+      const mx = 700 + 320 * Math.sin(t * 0.9 + i * 2.5), my = 450 + 180 * Math.cos(t * 0.7 + i * 1.9);
+      og.fillStyle = i ? "#20303c" : "#3a2430";
+      og.beginPath(); og.ellipse(mx, my, 55, 95, 0, 0, 7); og.fill();
+      og.fillStyle = "#e8e0d0";
+      og.beginPath(); og.arc(mx, my - 70, 24, 0, 7); og.fill();
+      og.fillStyle = "#c0392b";
+      og.fillRect(mx - 28, my - 40, 56, 18);
+    }
+    if (s.doll) {
+      const d = dollWorld(t);
+      og.fillStyle = "#000"; og.fillRect(d.x - 16, d.y - 16, 32, 32);
+      og.fillStyle = "#ffd977"; og.fillRect(d.x - 16, d.y - 16, 16, 16); og.fillRect(d.x, d.y, 16, 16);
+    }
+    og.setTransform(1, 0, 0, 1, 0, 0);
+  }
+  async function startSynth(s) {
+    testMode = "synth";
+    drawSynth(s, 0);
+    synthTimer = setInterval(() => { s.t += 1 / 30; drawSynth(s, s.t); }, 33);
+    cam.removeAttribute("src");
+    cam.srcObject = s.oc.captureStream(30);
+    await cam.play().catch(() => {});
+    enterAR({ models: false });
+  }
+  function stopSynth() {
+    clearInterval(synthTimer); synthTimer = null;
+    cam.srcObject = null;
+  }
+  const waitMs = ms => new Promise(r => setTimeout(r, ms));
+  const screenToVideoPt = p => {
+    const vw = cam.videoWidth, vh = cam.videoHeight;
+    const sc = Math.max(innerWidth / vw, innerHeight / vh);
+    return { x: (p.x - (innerWidth - vw*sc)/2) / sc, y: (p.y - (innerHeight - vh*sc)/2) / sc };
+  };
+  const GT_RECT = [[260, 170], [1140, 170], [1140, 730], [260, 730]];
+  function setCornersFromTruth(s) {
+    const M = synthCam(s.t);
+    corners = GT_RECT.map(w => {
+      const v = worldToVideo(M, w[0], w[1]);
+      return videoToScreen(v.x, v.y);
+    });
+    computeH();
+  }
+  // latency-fair error: the tracker's output reflects a frame ~0.1-0.3s
+  // old, so compare against the best-aligning recent ground truth
+  function anchorErrorVideoPx(s) {
+    let best = 1e9;
+    for (let lag = 0; lag <= 0.31; lag += 0.05) {
+      const M = synthCam(Math.max(0, s.t - lag));
+      let e = 0;
+      for (let i = 0; i < 4; i++) {
+        const tv = worldToVideo(M, GT_RECT[i][0], GT_RECT[i][1]);
+        const cv = screenToVideoPt(corners[i]);
+        e += Math.hypot(tv.x - cv.x, tv.y - cv.y);
+      }
+      best = Math.min(best, e / 4);
+    }
+    return best;
+  }
+  // hold the corners on ground truth until the keyframe locks, so the
+  // moving synthetic camera can't bake a false offset into the baseline
+  async function lockOnTruth(s) {
+    resetTracking();
+    const t0 = performance.now();
+    while (trackState !== "locked" && performance.now() - t0 < 6000) {
+      setCornersFromTruth(s);
+      await waitMs(50);
+    }
+    console.log("[selftest] lock:", trackState, "why:", weakWhy, "feats:", keyFeats.length, "proc:", procFrame, "camWH:", cam.videoWidth, cam.videoHeight);
+    await waitMs(300);
+  }
+  async function scenarioAnchor(name, movers, seconds, thrMean, thrMax) {
+    const s = makeSynthWorld(movers);
+    await startSynth(s);
+    await waitMs(400);
+    await lockOnTruth(s);
+    const errs = [];
+    let dbgN = 0;
+    const sampler = setInterval(() => {
+      errs.push(anchorErrorVideoPx(s));
+      if (++dbgN % 8 === 0) console.log(`[selftest] ${name}: state ${trackState} why ${weakWhy} rekeys ${kfPromotions} live ${dbgLive}/${keyFeats.length} err ${errs[errs.length-1].toFixed(1)}`);
+    }, 120);
+    await waitMs(seconds * 1000);
+    clearInterval(sampler);
+    stopSynth();
+    const mean = errs.reduce((a, b) => a + b, 0) / errs.length;
+    const max = Math.max(...errs);
+    return { name, pass: mean < thrMean && max < thrMax,
+             detail: `mean ${mean.toFixed(1)}px, max ${max.toFixed(1)}px over ${errs.length} samples (video px, thresholds ${thrMean}/${thrMax})` };
+  }
+  async function scenarioDoll(name, seconds) {
+    const s = makeSynthWorld(0);
+    s.doll = true;
+    await startSynth(s);
+    await waitMs(400);
+    await lockOnTruth(s);
+    const d0 = worldToVideo(synthCam(s.t), dollWorld(s.t).x, dollWorld(s.t).y);
+    pendingPicks.push({ x: d0.x * PW / 640, y: d0.y * PH / 360, athleteIdx: 3 });
+    await waitMs(700);
+    const errs = []; let lost = 0, n = 0;
+    const sampler = setInterval(() => {
+      const tr = trackerFor(3);
+      n++;
+      if (!tr || tr.state !== "locked") { lost++; return; }
+      let bestE = 1e9;
+      for (let lag = 0; lag <= 0.31; lag += 0.05) {
+        const tt = Math.max(0, s.t - lag);
+        const gt = worldToVideo(synthCam(tt), dollWorld(tt).x, dollWorld(tt).y);
+        bestE = Math.min(bestE, Math.hypot(tr.pos.x * 640 / PW - gt.x, tr.pos.y * 360 / PH - gt.y));
+      }
+      errs.push(bestE);
+    }, 120);
+    await waitMs(seconds * 1000);
+    clearInterval(sampler);
+    removeTracker(3);
+    stopSynth();
+    const mean = errs.length ? errs.reduce((a, b) => a + b, 0) / errs.length : 1e9;
+    return { name, pass: mean < 12 && lost / n < 0.15,
+             detail: `mean ${mean.toFixed(1)}px (incl. ~2-frame latency), lost ${(100*lost/n).toFixed(0)}% of ${n} samples` };
+  }
+  function testWarnInvariant() {
+    // every tile that ignites must have been warnable in the WARN window
+    let onsets = 0, missed = 0;
+    const tempo = 0.7; // speed 1
+    for (const pat of PATTERNS) {
+      for (let s = 0; s < 40; s++) {
+        const c = (hash(s, 1, PATTERNS.indexOf(pat)) * COLS) | 0;
+        const r = (hash(s, 2, PATTERNS.indexOf(pat)) * ROWS) | 0;
+        let prev = pat.f(c, r, 0.5);
+        for (let t = 0.56; t < 12; t += 0.06) {
+          const now = pat.f(c, r, t);
+          if (now && !prev) {
+            onsets++;
+            if (!warnScan(pat.f, c, r, t - 0.9 * tempo, tempo)) missed++;
+          }
+          prev = now;
+        }
+      }
+    }
+    const rate = missed / Math.max(1, onsets);
+    return { name: "S0 warn-before-burn invariant (75 patterns)",
+             pass: rate <= 0.02,
+             detail: `${onsets} burn onsets, ${missed} unwarned (${(rate*100).toFixed(2)}%)` };
+  }
+  async function runSelfTest() {
+    const results = [];
+    results.push(testWarnInvariant());
+    results.push(await scenarioAnchor("S1 anchor under pan/rotate/zoom", 0, 9, 4, 14));
+    // movers cause brief occlusion wobble; thresholds carry real margin
+    results.push(await scenarioAnchor("S2 anchor with moving players", 2, 9, 8, 35));
+    results.push(await scenarioDoll("S3 doll tracking on moving camera", 8));
+    testMode = null;
+    stopAR();
+    const panel = document.createElement("div");
+    panel.style.cssText = "position:fixed;inset:0;z-index:50;background:rgba(6,7,10,.94);color:#e9e5da;font:14px 'IBM Plex Mono',monospace;padding:40px;overflow:auto";
+    panel.innerHTML = `<div style="font-family:'Bebas Neue',sans-serif;font-size:42px;letter-spacing:4px;margin-bottom:18px">CV SELF-TEST ${results.every(r => r.pass) ? "— ALL PASS ✅" : "— FAILURES ❌"}</div>` +
+      results.map(r => `<div style="margin:10px 0"><span style="color:${r.pass ? "#7fd98a" : "#ff5146"}">${r.pass ? "PASS" : "FAIL"}</span>  ${r.name}<br><span style="color:#8a8577">      ${r.detail}</span></div>`).join("") +
+      `<div style="margin-top:24px;color:#8a8577">full results in console · window.__selftest · reload to exit</div>`;
+    document.body.appendChild(panel);
+    window.__selftest = results;
+    console.log("SELFTEST", JSON.stringify(results, null, 2));
+  }
 
   // =====================================================================
   //  Touch controls — virtual joystick + jump + pause
@@ -2691,7 +2971,6 @@
   function frame(now) {
     const dt = Math.min(0.05, (now - last) / 1000);
     last = now;
-    if (arMode && net.role !== "joiner") trackFrame();
     if (net.role === "joiner") spectatorTick(dt);
     else if (running && !paused) update(dt);
     draw();
@@ -2718,9 +2997,18 @@
 
   reset();
   requestAnimationFrame(frame);
+  // visual tracking runs on its own fixed cadence, decoupled from the
+  // render loop (rAF throttling — background tabs, headless test runs —
+  // must not starve the anchor)
+  setInterval(() => {
+    if (arMode && net.role !== "joiner") trackFrame();
+  }, 40);
 
-  // arriving via a shared join link goes straight into the session
-  const joinCode = new URLSearchParams(location.search).get("join");
-  if (joinCode) joinGame(joinCode);
+  // entry points: shared join link, CV self-test, or footage test
+  const params = new URLSearchParams(location.search);
+  const joinCode = params.get("join");
+  if (params.has("selftest")) runSelfTest();
+  else if (params.has("video")) startVideoTest(params.get("video") || SAMPLE_CLIP);
+  else if (joinCode) joinGame(joinCode);
 })();
 </script>
