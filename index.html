@@ -568,7 +568,7 @@
         if (p.x < nx) nx = p.x; if (p.x > xx) xx = p.x;
         if (p.y < ny) ny = p.y; if (p.y > xy) xy = p.y;
       }
-      const rad = Math.max(3, Math.max(xx - nx, xy - ny) * k * 0.16);
+      const rad = Math.max(4, Math.max(xx - nx, xy - ny) * k * 0.22);
       for (const p of pts) stampDisc(segMask, p.x * k, p.y * k, rad);
       for (const [a, b] of POSE_EDGES) {
         const pa = kp[a], pb = kp[b];
