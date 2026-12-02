@@ -567,6 +567,7 @@
   let keyPyr = null, curPyr = null, keyFeats = [], keyCorners = null;
   let Ts = null, lastT = null, failCount = 0, procFrame = 0, trackState = "off";
   let detRegion = null, weakWhy = "", prevQC = null, dbgLive = 0;
+  let frameDelta = null, prevFitT = null; // camera motion between processed frames
   // exclusion masks for feature recruitment:
   // actMap — per-pixel temporal activity (anything that moved recently)
   // segMask — person segmentation (loaded in the background; best-effort)
@@ -574,7 +575,7 @@
   // person mask built from MoveNet multi-pose skeletons (up to 6 people):
   // capsules stamped along the limbs — unambiguous output, and visible as
   // a red silhouette overlay during calibration
-  let segMask = null;
+  let segMask = null, maskCovLast = 0;
   let maskCanvas = null, maskCtx = null, maskImg = null;
   const POSE_EDGES = [[0,5],[0,6],[5,6],[5,7],[7,9],[6,8],[8,10],[5,11],[6,12],[11,12],[11,13],[13,15],[12,14],[14,16],[1,2],[3,4]];
 
@@ -587,19 +588,57 @@
     segTaskLoading = (async () => {
       const mp = await import("https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10/vision_bundle.mjs");
       const fileset = await mp.FilesetResolver.forVisionTasks("https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10/wasm");
-      segTask = await mp.ImageSegmenter.createFromOptions(fileset, {
+      const make = delegate => mp.ImageSegmenter.createFromOptions(fileset, {
         baseOptions: {
           modelAssetPath: "https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_segmenter/float16/latest/selfie_segmenter.tflite",
-          delegate: "GPU",
+          delegate,
         },
         runningMode: "VIDEO",
         outputCategoryMask: false,
         outputConfidenceMasks: true,
       });
+      try { segTask = await make("GPU"); }
+      catch (e) { segTask = await make("CPU"); } // headless / no-WebGL devices
       console.log("[arena] segmentation ready");
     })();
     segTaskLoading.catch(e => console.warn("[arena] segmentation unavailable (pose capsules only):", e));
     return segTaskLoading;
+  }
+  // SANITY GATES for the segmentation model (it is trained on near-field
+  // people and can output garbage on wide shots): (1) it must read
+  // confidently at the pose skeletons' own pixels, (2) a "person" mask
+  // covering most of the frame is wrong by definition in a floor view.
+  function segCoverage(m, flip) {
+    let n = 0, t = 0;
+    for (let i = 0; i < m.d.length; i += 3) {
+      t++;
+      let v = m.d[i];
+      if (flip) v = 1 - v;
+      if (v > 0.4) n++;
+    }
+    return n / t;
+  }
+  function segDecide(datas, samples, vw, vh) {
+    let idx = -1, flip = false;
+    if (samples.length) {
+      let conf = -1;
+      datas.forEach((m, i) => {
+        let s = 0;
+        for (const p of samples) {
+          const mx = Math.min(m.w - 1, Math.max(0, (p.x / vw * m.w) | 0));
+          const my = Math.min(m.h - 1, Math.max(0, (p.y / vh * m.h) | 0));
+          s += m.d[my * m.w + mx];
+        }
+        s /= samples.length;
+        const v = Math.max(s, 1 - s);
+        if (v > conf) { conf = v; idx = i; flip = s < 0.5; }
+      });
+      if (conf < 0.65) return null; // doesn't actually see the people
+    } else if (segChannel >= 0 && segChannel < datas.length) {
+      idx = segChannel; flip = segFlip; // no skeletons: reuse calibration
+    } else return null;
+    if (segCoverage(datas[idx], flip) > 0.45) return null; // mask flood
+    return { idx, flip };
   }
   function applySegmentation(poses) {
     if (!segTask || !cam.videoWidth || !segMask) return false;
@@ -611,22 +650,9 @@
       const datas = masks.map(m => ({ w: m.width, h: m.height, d: m.getAsFloat32Array() }));
       const samples = [];
       for (const pose of poses) for (const p of pose.keypoints) if (p.score > 0.4) samples.push(p);
-      if (samples.length) {
-        let best = -1, bestV = -1;
-        datas.forEach((m, i) => {
-          let s = 0;
-          for (const p of samples) {
-            const mx = Math.min(m.w - 1, Math.max(0, (p.x / cam.videoWidth * m.w) | 0));
-            const my = Math.min(m.h - 1, Math.max(0, (p.y / cam.videoHeight * m.h) | 0));
-            s += m.d[my * m.w + mx];
-          }
-          s /= samples.length;
-          const v = Math.max(s, 1 - s);
-          if (v > bestV) { bestV = v; best = i; segFlip = s < 0.5; }
-        });
-        segChannel = best;
-      }
-      if (segChannel < 0 || segChannel >= datas.length) segChannel = datas.length - 1;
+      const pick = segDecide(datas, samples, cam.videoWidth, cam.videoHeight);
+      if (!pick) return false; // unreliable on this footage — capsules take over
+      segChannel = pick.idx; segFlip = pick.flip;
       const m = datas[segChannel];
       for (let y = 0; y < PH; y++) {
         const my = ((y / PH) * m.h) | 0;
@@ -739,6 +765,9 @@
     // dilate: keep features away from the moving silhouette contour too
     if (!maskRaw) maskRaw = new Uint8Array(PW * PH);
     maskRaw.set(segMask);
+    let mc = 0, mt = 0;
+    for (let i = 0; i < maskRaw.length; i += 4) { mt++; if (maskRaw[i]) mc++; }
+    maskCovLast = mc / mt;
     dilateMask(segMask, 7);
     // overlay: solid red = identified person, faint ring = exclusion margin
     if (!maskCanvas) {
@@ -1080,6 +1109,7 @@
     keyCorners = corners.map(p => ({ x: p.x, y: p.y }));
     Ts = [1, 0, 0, 0, 1, 0, 0, 0, 1];
     lastT = [1, 0, 0, 0, 1, 0, 0, 0, 1];
+    prevFitT = null; // frame-delta restarts from the new key basis
     failCount = 0;
   }
   function trackFrame() {
@@ -1115,7 +1145,14 @@
     }
     objTrack(curPyr);
     // warm-up: the first keyframe waits ~0.5s so the motion map has history
-    if (!keyFeats.length) { if (procFrame >= 16) makeKeyframe(curPyr); return; }
+    if (!keyFeats.length) {
+      if (procFrame >= 16) makeKeyframe(curPyr);
+      if (!keyFeats.length && anchorPill) { // don't show a stale "anchored" lie
+        anchorPill.textContent = "⚠ gathering anchor features…";
+        anchorPill.classList.add("weak");
+      }
+      return;
+    }
     // match the ORIGINAL keyframe features against the current frame;
     // each feature's last-seen position only seeds the search
     const pairs = [], pairFeat = [];
@@ -1162,6 +1199,13 @@
       }
     }
     if (T) {
+      // inter-frame camera motion: used to carry independent object
+      // trackers (dolls) through pans and rotations
+      if (prevFitT) {
+        const inv = m3inv(prevFitT);
+        if (inv) frameDelta = m3mul(T, inv);
+      }
+      prevFitT = T;
       lastT = T;
       // features that failed this frame (occlusion, blur) get their next
       // search guess from the global transform — so they reacquire at the
@@ -1233,6 +1277,7 @@
     procCanvas = null; keyPyr = null; curPyr = null; keyFeats = [];
     keyCorners = null; Ts = null; trackState = "off"; procFrame = 0; failCount = 0;
     actMap = null; prevL0 = null; segMask = null;
+    frameDelta = null; prevFitT = null;
     resetObject();
   }
 
@@ -1308,10 +1353,13 @@
     }
     pendingPicks = [];
     for (const tr of trackers) {
-      // motion-predicted search center
+      // motion-predicted search center: own velocity + the camera's
+      // inter-frame motion (a still doll moves on screen when the camera pans)
       const pvx = tr.pos.x - tr.prev.x, pvy = tr.pos.y - tr.prev.y;
-      const pcx = Math.min(img.w - OT - 3, Math.max(OT + 2, tr.pos.x + pvx * 0.8));
-      const pcy = Math.min(img.h - OT - 3, Math.max(OT + 2, tr.pos.y + pvy * 0.8));
+      let px0 = tr.pos.x + pvx * 0.8, py0 = tr.pos.y + pvy * 0.8;
+      if (frameDelta) { const q = m3pt(frameDelta, px0, py0); px0 = q.x; py0 = q.y; }
+      const pcx = Math.min(img.w - OT - 3, Math.max(OT + 2, px0));
+      const pcy = Math.min(img.h - OT - 3, Math.max(OT + 2, py0));
       let bx = 0, by = 0, best = -2;
       const R = tr.state === "lost" ? OSEARCH * 2 : OSEARCH; // widen when lost
       for (let dy = -R; dy <= R; dy += 2) for (let dx = -R; dx <= R; dx += 2) {
@@ -1328,16 +1376,16 @@
         if (s > best) { best = s; bx = cx; by = cy; }
       }
       let ok = false;
-      if (best > 0.55) {
+      if (best > 0.5) {
         // anti-drift: the adapted template must still resemble the original
         const orig = nccAt(img, bx, by, tr.tpl0, tr.t0m, tr.t0n);
         if (orig > 0.25) {
           tr.prev = tr.pos; tr.pos = { x: bx, y: by };
           tr.miss = 0;
           if (tr.state !== "locked") { tr.state = "locked"; updateObjUI(); }
-          if (best > 0.82) { // slow adaptation to pose/lighting changes
+          if (best > 0.78) { // adapt to pose/lighting/rotation changes
             samplePatch(img, bx, by, objBuf);
-            for (let k = 0; k < tr.tpl.length; k++) tr.tpl[k] = tr.tpl[k] * 0.85 + objBuf[k] * 0.15;
+            for (let k = 0; k < tr.tpl.length; k++) tr.tpl[k] = tr.tpl[k] * 0.78 + objBuf[k] * 0.22;
             const st = patchStats(tr.tpl);
             tr.tm = st.mean; tr.tn = st.norm;
           }
@@ -2044,13 +2092,89 @@
              pass: rate <= 0.02,
              detail: `${onsets} burn onsets, ${missed} unwarned (${(rate*100).toFixed(2)}%)` };
   }
+  function testSegGates() {
+    const uni = f => ({ w: 16, h: 16, d: new Float32Array(256).fill(f) });
+    const blob = inv => {
+      const m = { w: 16, h: 16, d: new Float32Array(256).fill(inv ? 0.9 : 0.05) };
+      for (let y = 0; y < 5; y++) for (let x = 0; x < 5; x++) m.d[y*16 + x] = inv ? 0.05 : 0.9;
+      return m;
+    };
+    const samples = [{ x: 10, y: 10, score: 1 }]; // inside the blob on an 80x80 "video"
+    const cases = [
+      ["uniform garbage rejected", segDecide([uni(0.55)], samples, 80, 80) === null],
+      ["frame-flood rejected", segDecide([uni(0.95)], samples, 80, 80) === null],
+      ["clean blob accepted", (() => { const r = segDecide([blob(false)], samples, 80, 80); return !!r && r.flip === false; })()],
+      ["inverted blob accepted+flipped", (() => { const r = segDecide([blob(true)], samples, 80, 80); return !!r && r.flip === true; })()],
+    ];
+    return { name: "S0b segmentation sanity gates",
+             pass: cases.every(c => c[1]),
+             detail: cases.map(c => `${c[1] ? "✓" : "✗"} ${c[0]}`).join(" · ") };
+  }
+  // S5: the real pipeline + real models on real broadcast footage —
+  // the field must stay recruitable (no mask flood, anchor holds)
+  async function scenarioFootage(name) {
+    testMode = "footage";
+    try {
+      await Promise.race([
+        Promise.all([loadPose(), loadSegTask()]),
+        new Promise((_, rej) => setTimeout(() => rej(new Error("model load timeout")), 40000)),
+      ]);
+    } catch (e) {
+      testMode = null;
+      return { name, pass: false, detail: "models unavailable: " + (e && e.message) };
+    }
+    cam.crossOrigin = "anonymous";
+    cam.srcObject = null;
+    cam.src = SAMPLE_CLIP;
+    cam.muted = true; cam.loop = false;
+    await new Promise(res => {
+      cam.addEventListener("loadeddata", res, { once: true });
+      cam.play().catch(() => {});
+      setTimeout(res, 25000);
+    });
+    if (!cam.videoWidth) { testMode = null; return { name, pass: false, detail: "clip unavailable" }; }
+    cam.pause();
+    cam.currentTime = 1.0;
+    await waitMs(500);
+    enterAR({ models: true });
+    // the sand area of the sample clip, as fractions of the frame
+    const vw = cam.videoWidth, vh = cam.videoHeight;
+    corners = [[0.10, 0.55], [0.92, 0.62], [0.95, 0.97], [0.03, 0.85]]
+      .map(q => videoToScreen(q[0] * vw, q[1] * vh));
+    computeH();
+    resetTracking();
+    await waitMs(3000); // warm-up, masks engage
+    // measure over the stable wide shot (1.0s–4.2s); after the kick the
+    // broadcast whips away and holding the anchor frozen is the correct
+    // behavior, not a tracking failure
+    const feats = [], covs = []; let lockedN = 0, N = 0;
+    for (let step = 0; step < 16; step++) {
+      cam.currentTime = Math.min((cam.duration || 10) - 0.05, 1.0 + step * 0.2);
+      await waitMs(280);
+      N++;
+      feats.push(keyFeats.length);
+      covs.push(maskCovLast);
+      if (trackState === "locked") lockedN++;
+    }
+    cam.pause(); cam.removeAttribute("src");
+    testMode = null;
+    feats.sort((a, b) => a - b); covs.sort((a, b) => a - b);
+    const medF = feats[(feats.length / 2) | 0];
+    const covP90 = covs[(covs.length * 0.9) | 0];
+    const lockFrac = lockedN / N;
+    return { name,
+      pass: medF >= 18 && covP90 < 0.45 && lockFrac >= 0.6,
+      detail: `median feats ${medF} (≥18) · mask coverage p90 ${(covP90*100).toFixed(0)}% (<45%) · locked ${(lockFrac*100).toFixed(0)}% (≥60%)` };
+  }
   async function runSelfTest() {
     const results = [];
     results.push(testWarnInvariant());
+    results.push(testSegGates());
     results.push(await scenarioAnchor("S1 anchor under pan/rotate/zoom", 0, 9, 4, 14));
     // movers cause brief occlusion wobble; thresholds carry real margin
     results.push(await scenarioAnchor("S2 anchor with moving players", 2, 9, 8, 35));
     results.push(await scenarioDoll("S3 doll tracking on moving camera", 8));
+    results.push(await scenarioFootage("S5 real footage: beach soccer anchoring"));
     testMode = null;
     stopAR();
     const panel = document.createElement("div");
