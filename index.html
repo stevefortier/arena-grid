@@ -424,8 +424,10 @@
     arMode = true; arCalibrating = true;
     corners = defaultCorners(); computeH();
     resetTracking();
-    // pose model (person mask + human controller) warms up in the background
+    // pose model (person mask + human controller) and the per-pixel
+    // segmenter both warm up in the background
     loadPose().then(() => poseLoop()).catch(() => {});
+    loadSegTask();
     document.getElementById("anchor").classList.remove("hidden");
     overlay.classList.add("hidden");
     arBar.classList.remove("hidden");
@@ -547,6 +549,71 @@
   let maskCanvas = null, maskCtx = null, maskImg = null;
   const POSE_EDGES = [[0,5],[0,6],[5,6],[5,7],[7,9],[6,8],[8,10],[5,11],[6,12],[11,12],[11,13],[13,15],[12,14],[14,16],[1,2],[3,4]];
 
+  // MediaPipe ImageSegmenter (tasks-vision): true per-pixel person mask.
+  // The right channel/polarity is CALIBRATED against the pose keypoints —
+  // whichever reads "high" where the skeleton is, is the person channel.
+  let segTask = null, segTaskLoading = null, segChannel = -1, segFlip = false;
+  function loadSegTask() {
+    if (segTask || segTaskLoading) return segTaskLoading;
+    segTaskLoading = (async () => {
+      const mp = await import("https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10/vision_bundle.mjs");
+      const fileset = await mp.FilesetResolver.forVisionTasks("https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10/wasm");
+      segTask = await mp.ImageSegmenter.createFromOptions(fileset, {
+        baseOptions: {
+          modelAssetPath: "https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_segmenter/float16/latest/selfie_segmenter.tflite",
+          delegate: "GPU",
+        },
+        runningMode: "VIDEO",
+        outputCategoryMask: false,
+        outputConfidenceMasks: true,
+      });
+      console.log("[arena] segmentation ready");
+    })();
+    segTaskLoading.catch(e => console.warn("[arena] segmentation unavailable (pose capsules only):", e));
+    return segTaskLoading;
+  }
+  function applySegmentation(poses) {
+    if (!segTask || !cam.videoWidth || !segMask) return;
+    let res = null;
+    try {
+      res = segTask.segmentForVideo(cam, performance.now());
+      const masks = res && res.confidenceMasks;
+      if (!masks || !masks.length) return;
+      const datas = masks.map(m => ({ w: m.width, h: m.height, d: m.getAsFloat32Array() }));
+      const samples = [];
+      for (const pose of poses) for (const p of pose.keypoints) if (p.score > 0.4) samples.push(p);
+      if (samples.length) {
+        let best = -1, bestV = -1;
+        datas.forEach((m, i) => {
+          let s = 0;
+          for (const p of samples) {
+            const mx = Math.min(m.w - 1, Math.max(0, (p.x / cam.videoWidth * m.w) | 0));
+            const my = Math.min(m.h - 1, Math.max(0, (p.y / cam.videoHeight * m.h) | 0));
+            s += m.d[my * m.w + mx];
+          }
+          s /= samples.length;
+          const v = Math.max(s, 1 - s);
+          if (v > bestV) { bestV = v; best = i; segFlip = s < 0.5; }
+        });
+        segChannel = best;
+      }
+      if (segChannel < 0 || segChannel >= datas.length) segChannel = datas.length - 1;
+      const m = datas[segChannel];
+      for (let y = 0; y < PH; y++) {
+        const my = ((y / PH) * m.h) | 0;
+        for (let x = 0; x < PW; x++) {
+          const mx = ((x / PW) * m.w) | 0;
+          let v = m.d[my * m.w + mx];
+          if (segFlip) v = 1 - v;
+          if (v > 0.5) segMask[y * PW + x] = 1;
+        }
+      }
+    } catch (e) {
+    } finally {
+      if (res && res.close) try { res.close(); } catch (e) {}
+    }
+  }
+
   function stampDisc(mask, cx, cy, r) {
     const x0 = Math.max(0, (cx - r) | 0), x1 = Math.min(PW - 1, (cx + r) | 0);
     const y0 = Math.max(0, (cy - r) | 0), y1 = Math.min(PH - 1, (cy + r) | 0);
@@ -577,7 +644,27 @@
         for (let s = 0; s <= steps; s++)
           stampDisc(segMask, (pa.x + (pb.x - pa.x) * s / steps) * k, (pa.y + (pb.y - pa.y) * s / steps) * k, rad);
       }
+      // the head is bigger than its five keypoints: one proper disc over
+      // the face cluster, extended up along shoulders->nose to cover hair
+      const face = [0, 1, 2, 3, 4].map(i => kp[i]).filter(p => p && p.score > 0.25);
+      if (face.length) {
+        let fx = 0, fy = 0;
+        for (const p of face) { fx += p.x; fy += p.y; }
+        fx = fx / face.length * k; fy = fy / face.length * k;
+        let ux = 0, uy = -1;
+        const ls = kp[5], rs = kp[6];
+        if (ls && rs && ls.score > 0.25 && rs.score > 0.25) {
+          const sx = (ls.x + rs.x) / 2 * k, sy = (ls.y + rs.y) / 2 * k;
+          const dn = Math.hypot(fx - sx, fy - sy) || 1;
+          ux = (fx - sx) / dn; uy = (fy - sy) / dn;
+        }
+        const hr = rad * 2.0;
+        stampDisc(segMask, fx, fy, hr);
+        stampDisc(segMask, fx + ux * hr * 0.9, fy + uy * hr * 0.9, hr * 0.9);
+      }
     }
+    // per-pixel segmentation (when available) refines the capsules
+    applySegmentation(poses);
     // red silhouette overlay, drawn during calibration
     if (!maskCanvas) {
       maskCanvas = document.createElement("canvas");
