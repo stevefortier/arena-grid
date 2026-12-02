@@ -226,6 +226,16 @@
     border: 1px solid rgba(233,229,218,.35); box-shadow: none;
   }
   #arErr { color: var(--red); font-size: 12px; max-width: 46ch; display: none; }
+  .lab-label {
+    margin-top: 10px; font-size: 10px; letter-spacing: 2.5px;
+    text-transform: uppercase; color: var(--dim);
+  }
+  #overlay button.mini {
+    font-size: 16px; letter-spacing: 2px; padding: 8px 16px 6px;
+    background: rgba(94,200,229,.08); color: var(--bone);
+    border: 1px solid rgba(94,200,229,.3); box-shadow: none;
+  }
+  #overlay button.mini:hover { background: rgba(94,200,229,.18); }
   #overlay.hidden { display: none; }
   #overlay h1 {
     font-family: "Bebas Neue", "Arial Narrow", sans-serif;
@@ -325,6 +335,13 @@
     <button id="joinBtn" class="secondary">Join LAN 🔗</button>
   </div>
   <p id="arErr"></p>
+  <div class="lab-label">CV LAB · synthetic worlds &amp; footage for exercising the AR</div>
+  <div class="btn-row lab-row">
+    <button class="mini" data-world="parquet">🌍 Parquet</button>
+    <button class="mini" data-world="asphalt">🌍 Asphalt</button>
+    <button class="mini" data-world="pitch" data-cam="orbit">🌍 Pitch·orbit</button>
+    <button class="mini" id="clipBtn">🎬 Soccer clip</button>
+  </div>
 </div>
 
 <script>
@@ -2201,6 +2218,17 @@
   document.getElementById("joinBtn").addEventListener("click", () => {
     const code = prompt("Session code (4 letters, from the host's screen):");
     if (code && code.trim()) joinGame(code.trim());
+  });
+  // CV Lab entries on the main menu
+  for (const b of document.querySelectorAll(".lab-row button[data-world]")) {
+    b.addEventListener("click", () => {
+      overlay.classList.add("hidden");
+      startWorldSim(b.dataset.world, b.dataset.cam || undefined);
+    });
+  }
+  document.getElementById("clipBtn").addEventListener("click", () => {
+    overlay.classList.add("hidden");
+    startVideoTest(SAMPLE_CLIP);
   });
 
   // =====================================================================
