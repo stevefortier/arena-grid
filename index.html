@@ -464,12 +464,30 @@
       return;
     }
     if (!arCalibrating || !corners) return;
+    // hit-test against each anchor's on-screen position — a stray anchor
+    // outside the viewport is grabbable at its edge chip
     let bi = -1, bd = 1e9;
     corners.forEach((p, i) => {
-      const d = Math.hypot(p.x - e.clientX, p.y - e.clientY);
+      const cx = Math.min(innerWidth - 28, Math.max(28, p.x));
+      const cy = Math.min(innerHeight - 28, Math.max(28, p.y));
+      const d = Math.hypot(cx - e.clientX, cy - e.clientY);
       if (d < bd) { bd = d; bi = i; }
     });
-    if (bd < 70) { dragIdx = bi; canvas.setPointerCapture(e.pointerId); }
+    if (bd < 70) {
+      dragIdx = bi;
+      const p = corners[bi];
+      if (p.x < 0 || p.y < 0 || p.x > innerWidth || p.y > innerHeight) {
+        // RECALL: pull the stray anchor to the finger, then drag as usual
+        const np = { x: e.clientX, y: e.clientY };
+        corners[bi] = np;
+        if (keyCorners && Ts) {
+          const Ti = m3inv(Ts);
+          if (Ti) keyCorners[bi] = m3pt(Ti, np.x, np.y);
+        }
+        computeH();
+      }
+      canvas.setPointerCapture(e.pointerId);
+    }
   });
   canvas.addEventListener("pointermove", e => {
     if (dragIdx < 0 || !arCalibrating) return;
@@ -2122,6 +2140,27 @@
         ctx.beginPath(); ctx.arc(p.x, p.y, 26, 0, 7); ctx.fill();
         ctx.fillStyle = "#ffc93d";
         ctx.beginPath(); ctx.arc(p.x, p.y, 7, 0, 7); ctx.fill();
+      }
+      // edge chips for anchors that wandered off-screen: pinned to the
+      // nearest screen edge, arrow pointing at the stray anchor — tap to recall
+      for (const p of corners) {
+        if (p.x >= 0 && p.y >= 0 && p.x <= innerWidth && p.y <= innerHeight) continue;
+        const cx = Math.min(innerWidth - 28, Math.max(28, p.x));
+        const cy = Math.min(innerHeight - 28, Math.max(28, p.y));
+        const dir = Math.atan2(p.y - cy, p.x - cx);
+        const pulse = 0.6 + 0.4 * Math.sin(performance.now() / 180);
+        ctx.fillStyle = "rgba(10,12,16,0.85)";
+        ctx.beginPath(); ctx.arc(cx, cy, 22, 0, 7); ctx.fill();
+        ctx.strokeStyle = `rgba(255,201,61,${pulse})`;
+        ctx.lineWidth = 2.5;
+        ctx.stroke();
+        ctx.save();
+        ctx.translate(cx, cy); ctx.rotate(dir);
+        ctx.fillStyle = "#ffc93d";
+        ctx.beginPath();
+        ctx.moveTo(14, 0); ctx.lineTo(3, -8); ctx.lineTo(3, 8);
+        ctx.closePath(); ctx.fill();
+        ctx.restore();
       }
       ctx.restore();
       return; // no entities during calibration
