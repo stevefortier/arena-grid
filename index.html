@@ -5052,23 +5052,28 @@
       ctx.restore();
     }
 
-    // multi-person tracks: id-labeled boxes, so you can SEE identities held
+    // multi-person tracks: id-labeled boxes, so you can SEE identities
+    // held — a CLAIMED person wears their athlete's color and name
     if (arMode && pTracks.length) {
       const M = procToScreenMat();
       const sc2 = M[0];
       ctx.font = "bold 13px system-ui";
       ctx.textAlign = "center";
       for (const p of pTracks) {
+        const owner = trackers.find(t2 => t2.pid === p.id);
+        const ath = owner && athletes && athletes[owner.athleteIdx];
         const sp = m3pt(M, p.x, p.y);
         const hw = (p.h || 16) * sc2 * 0.42, hh = (p.h || 16) * sc2 * 0.62;
-        const hue = (p.id * 137.5) % 360;
-        ctx.strokeStyle = p.state === "occluded" ? `hsla(${hue},80%,65%,0.35)` : `hsla(${hue},80%,65%,0.9)`;
-        ctx.lineWidth = 2;
-        if (p.state === "occluded") ctx.setLineDash([5, 5]);
+        const dim = p.state === "occluded";
+        ctx.strokeStyle = ath
+          ? `rgba(${hexRgb(ath.color)},${dim ? 0.4 : 0.95})`
+          : `hsla(${(p.id * 137.5) % 360},80%,65%,${dim ? 0.35 : 0.9})`;
+        ctx.lineWidth = ath ? 3 : 2;
+        if (dim) ctx.setLineDash([5, 5]);
         ctx.strokeRect(sp.x - hw, sp.y - hh, hw * 2, hh * 2);
         ctx.setLineDash([]);
-        ctx.fillStyle = `hsla(${hue},80%,65%,0.95)`;
-        ctx.fillText("P" + p.id, sp.x, sp.y - hh - 5);
+        ctx.fillStyle = ctx.strokeStyle;
+        ctx.fillText(ath ? ath.name : "P" + p.id, sp.x, sp.y - hh - 5);
       }
       ctx.textAlign = "left";
     }
