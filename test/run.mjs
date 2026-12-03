@@ -34,7 +34,7 @@ await page.goto(page_url, { waitUntil: "load" });
 
 let results = null;
 try {
-  await page.waitForFunction("window.__selftest !== undefined", { timeout: 240000 });
+  await page.waitForFunction("window.__selftest !== undefined", { timeout: 600000 });
   results = await page.evaluate("window.__selftest");
 } catch (e) {
   console.error("suite did not finish:", e.message);

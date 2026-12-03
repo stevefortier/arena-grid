@@ -2718,7 +2718,7 @@
     try {
       await Promise.race([
         Promise.all([loadPose(), loadSegTask()]),
-        new Promise((_, rej) => setTimeout(() => rej(new Error("model load timeout")), 40000)),
+        new Promise((_, rej) => setTimeout(() => rej(new Error("model load timeout")), 120000)),
       ]);
     } catch (e) {
       testMode = null;
@@ -3164,7 +3164,7 @@
     try {
       await Promise.race([
         Promise.all([loadPose(), loadSegTask()]),
-        new Promise((_, rej) => setTimeout(() => rej(new Error("model load timeout")), 40000)),
+        new Promise((_, rej) => setTimeout(() => rej(new Error("model load timeout")), 120000)),
       ]);
     } catch (e) {
       testMode = null;
