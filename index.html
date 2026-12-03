@@ -925,7 +925,13 @@
     for (let i = 0; i < maskRaw.length; i += 4) { mt++; if (maskRaw[i]) mc++; }
     maskCovLast = mc / mt;
     dilateMask(segMask, 7);
-    // overlay: solid red = identified person, faint ring = exclusion margin
+    refreshMaskOverlay();
+  }
+  // overlay: solid red = identified person, faint ring = exclusion margin.
+  // Shared by the real-model path AND the ground-truth oracle, so the
+  // red marking is visible wherever the mask exists.
+  function refreshMaskOverlay() {
+    if (!segMask || !maskRaw) return;
     if (!maskCanvas) {
       maskCanvas = document.createElement("canvas");
       maskCanvas.width = PW; maskCanvas.height = PH;
@@ -2987,6 +2993,7 @@
           if (!maskRaw) maskRaw = new Uint8Array(PW * PH);
           maskRaw.set(segMask);
           dilateMask(segMask, 5);
+          refreshMaskOverlay();
           camPose(t);
         }
       },
