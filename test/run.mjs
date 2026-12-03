@@ -15,6 +15,7 @@ import { mkdtempSync, rmSync } from "fs";
 import { tmpdir } from "os";
 const profileDir = mkdtempSync(resolve(tmpdir(), "arena-selftest-"));
 const browser = await puppeteer.launch({
+  protocolTimeout: 1800000,
   executablePath: chrome,
   headless: "new",
   userDataDir: profileDir,
@@ -24,6 +25,10 @@ const browser = await puppeteer.launch({
 const cleanup = () => { try { rmSync(profileDir, { recursive: true, force: true }); } catch (e) {} };
 process.on("exit", cleanup);
 const page = await browser.newPage();
+await page.evaluateOnNewDocument(() => {
+  window.addEventListener("unhandledrejection", e =>
+    console.log("[selftest] UNHANDLED", String(e.reason && e.reason.stack || e.reason).slice(0, 400)));
+});
 await page.setViewport({ width: 1280, height: 720 });
 const t0 = Date.now();
 page.on("console", m => {
@@ -32,6 +37,7 @@ page.on("console", m => {
     console.log(`  · ${((Date.now() - t0) / 1000).toFixed(0)}s`, t);
 });
 page.on("pageerror", e => console.log("  ! pageerror:", String(e).slice(0, 300)));
+page.on("error", e => console.log("  !! TAB CRASHED:", String(e).slice(0, 200)));
 await page.goto(page_url, { waitUntil: "load" });
 
 let results = null;

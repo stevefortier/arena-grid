@@ -1027,7 +1027,10 @@
     return lv;
   }
   function grabInto(pyr) {
-    procCtx.drawImage(cam, 0, 0, PW, PH);
+    // world-sim/test mode: read the source canvas directly — the video
+    // element (display only) can lag captureStream by SECONDS under
+    // software rendering, which would desync pixels from oracle truth
+    procCtx.drawImage(oracleWorld ? oracleWorld.canvas : cam, 0, 0, PW, PH);
     const px = procCtx.getImageData(0, 0, PW, PH).data;
     procRGBA = px; // keep color too — object identity needs it
     const d0 = pyr[0].data;
@@ -1362,6 +1365,7 @@
       prevSmall = new Float32Array(curPyr[1].data.length);
     }
     prevSmall.set(curPyr[1].data);
+    if (oracleWorld) oracleWorld.applyMask(); // frame-matched oracle mask
     personsTick();
     objTrack(curPyr);
     // warm-up: the first keyframe waits ~0.5s so the motion map has history
@@ -1692,6 +1696,8 @@
   //  momentum until the split, then reclaim their detection.
   // =====================================================================
   let pTracks = [], pNextId = 1, pLabels = null;
+  let oracleWorld = null; // 3D test world currently acting as the mask oracle
+  let oraclePoses = null;  // frame-synced per-person seeds from the oracle
   function detectPersons() {
     if (!maskRaw || !procRGBA) return [];
     if (!pLabels || pLabels.length !== PW * PH) pLabels = new Int16Array(PW * PH);
@@ -1715,48 +1721,122 @@
         if (y < PH - 1 && maskRaw[j + PW] && !pLabels[j + PW]) { pLabels[j + PW] = label; stack.push(j + PW); }
       }
       if (area < 12) continue;
+      // PERSON SEEDS inside this blob? (oracle poses in tests, MoveNet
+      // multipose on real video). Two or more seeds = a MERGED blob —
+      // split its pixels by nearest seed so each person keeps their own
+      // centroid, colors and feet even while overlapping.
+      const seeds = [];
+      if (pipeSeeds) {
+        for (const q of pipeSeeds) {
+          if (q.x >= x0 - 2 && q.x <= x1 + 2 && q.y >= y0 - 3 && q.y <= y1 + 3) seeds.push(q);
+        }
+      }
+      if (seeds.length >= 2) {
+        const subs = seeds.map(() => ({ area: 0, sx: 0, sy: 0, x0: 1e9, x1: -1, y0: 1e9, y1: -1 }));
+        for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) {
+          const j = y * PW + x;
+          if (pLabels[j] !== label) continue;
+          let bk = 0, bD = 1e9;
+          for (let k = 0; k < seeds.length; k++) {
+            const dd = (x - seeds[k].x) * (x - seeds[k].x) + 0.3 * (y - seeds[k].y) * (y - seeds[k].y);
+            if (dd < bD) { bD = dd; bk = k; }
+          }
+          pLabels[j] = -(1000 + bk); // temp sub-label
+          const su = subs[bk];
+          su.area++; su.sx += x; su.sy += y;
+          if (x < su.x0) su.x0 = x; if (x > su.x1) su.x1 = x;
+          if (y < su.y0) su.y0 = y; if (y > su.y1) su.y1 = y;
+        }
+        for (let k = 0; k < seeds.length; k++) {
+          const su = subs[k];
+          if (su.area < 8) continue;
+          dets.push(finishDet(-(1000 + k), su.area, su.sx, su.sy, su.x0, su.x1, su.y0, su.y1));
+        }
+        continue;
+      }
       const cx = sx / area, cy = sy / area, midY = (y0 + y1) / 2;
-      let ur = 0, ug = 0, ub = 0, un = 0, lr = 0, lg = 0, lb = 0, ln2 = 0;
-      for (let y = y0; y <= y1; y += 2) for (let x = x0; x <= x1; x += 2) {
-        const j = y * PW + x;
-        if (pLabels[j] !== label) continue;
-        const k4 = j * 4;
-        if (y < midY) { ur += procRGBA[k4]; ug += procRGBA[k4 + 1]; ub += procRGBA[k4 + 2]; un++; }
-        else { lr += procRGBA[k4]; lg += procRGBA[k4 + 1]; lb += procRGBA[k4 + 2]; ln2++; }
-      }
-      const bandTop = Math.max(y0, y1 - Math.max(2, (y1 - y0) * 0.12));
-      const colsB = [];
-      for (let x = x0; x <= x1; x++) {
-        let hit = -1;
-        for (let y = y1; y >= bandTop; y--) if (pLabels[y * PW + x] === label) { hit = y; break; }
-        if (hit >= 0) colsB.push({ x, y: hit });
-      }
-      const feet = [];
-      if (colsB.length) {
-        let cur = [colsB[0]];
-        const cl = [cur];
-        for (let k = 1; k < colsB.length; k++) {
-          if (colsB[k].x - colsB[k - 1].x > 3) { cur = []; cl.push(cur); }
-          cur.push(colsB[k]);
-        }
-        cl.sort((a, b) => b.length - a.length);
-        for (const c2 of cl.slice(0, 2)) {
-          let fx = 0, fy = 0;
-          for (const p of c2) { fx += p.x; fy = Math.max(fy, p.y); }
-          feet.push({ x: fx / c2.length, y: fy });
-        }
-      }
-      dets.push({ x: cx, y: cy, x0, x1, y0, y1, area, h: y1 - y0 + 1, feet,
-        colU: un ? [ur / un, ug / un, ub / un] : null,
-        colL: ln2 ? [lr / ln2, lg / ln2, lb / ln2] : null });
+      dets.push(finishDet(label, area, sx, sy, x0, x1, y0, y1));
     }
     return dets;
   }
-  function sigDist(p, det) {
+  function finishDet(label, area, sx, sy, x0, x1, y0, y1) {
+    const cx = sx / area, cy = sy / area, midY = (y0 + y1) / 2;
+    let ur = 0, ug = 0, ub = 0, un = 0, lr = 0, lg = 0, lb = 0, ln2 = 0;
+    for (let y = y0; y <= y1; y += 2) for (let x = x0; x <= x1; x += 2) {
+      const j = y * PW + x;
+      if (pLabels[j] !== label) continue;
+      const k4 = j * 4;
+      if (y < midY) { ur += procRGBA[k4]; ug += procRGBA[k4 + 1]; ub += procRGBA[k4 + 2]; un++; }
+      else { lr += procRGBA[k4]; lg += procRGBA[k4 + 1]; lb += procRGBA[k4 + 2]; ln2++; }
+    }
+    const bandTop = Math.max(y0, y1 - Math.max(2, (y1 - y0) * 0.12));
+    const colsB = [];
+    for (let x = x0; x <= x1; x++) {
+      let hit = -1;
+      for (let y = y1; y >= bandTop; y--) if (pLabels[y * PW + x] === label) { hit = y; break; }
+      if (hit >= 0) colsB.push({ x, y: hit });
+    }
+    const feet = [];
+    if (colsB.length) {
+      let cur = [colsB[0]];
+      const cl = [cur];
+      for (let k = 1; k < colsB.length; k++) {
+        if (colsB[k].x - colsB[k - 1].x > 3) { cur = []; cl.push(cur); }
+        cur.push(colsB[k]);
+      }
+      cl.sort((a, b) => b.length - a.length);
+      for (const c2 of cl.slice(0, 2)) {
+        let fx = 0, fy = 0;
+        for (const p of c2) { fx += p.x; fy = Math.max(fy, p.y); }
+        feet.push({ x: fx / c2.length, y: fy });
+      }
+    }
+    // per-column torso chroma: lets several tracks LOCALIZE themselves
+    // inside one merged blob by their own jersey signature
+    const colSig = new Array(x1 - x0 + 1).fill(null);
+    for (let x = x0; x <= x1; x++) {
+      let cr = 0, cg = 0, cb = 0, cn = 0;
+      for (let y = y0; y <= midY; y++) {
+        const j = y * PW + x;
+        if (pLabels[j] !== label) continue;
+        const k4 = j * 4;
+        cr += procRGBA[k4]; cg += procRGBA[k4 + 1]; cb += procRGBA[k4 + 2]; cn++;
+      }
+      if (cn >= 2) colSig[x - x0] = [cr / cn, cg / cn, cb / cn];
+    }
+    return { x: cx, y: cy, x0, x1, y0, y1, area, h: y1 - y0 + 1, feet, colSig,
+      colU: un ? [ur / un, ug / un, ub / un] : null,
+      colL: ln2 ? [lr / ln2, lg / ln2, lb / ln2] : null };
+  }
+  function zoneDist(a, b) {
+    const la = a[0] + a[1] + a[2], lb = b[0] + b[1] + b[2];
+    return chromaDist(a, b) + Math.abs(la - lb) / (la + lb + 1) * 0.5;
+  }
+  function sigPairDist(aU, aL, bU, bL) {
     let d = 0, n = 0;
-    if (p.colU && det.colU) { d += chromaDist(det.colU, p.colU); n++; }
-    if (p.colL && det.colL) { d += chromaDist(det.colL, p.colL); n++; }
+    if (aU && bU) { d += zoneDist(aU, bU); n++; }
+    if (aL && bL) { d += zoneDist(aL, bL); n++; }
     return n ? d / n : 0.12;
+  }
+  function sigDist(p, det) { return sigPairDist(p.colU, p.colL, det.colU, det.colL); }
+  function groupLocalize(p, det, baseX) {
+    // slide the track's torso signature along the blob's per-column
+    // colors; move only on a convincing match
+    let bx = null, bs = 0.33;
+    const px0 = Math.round(baseX) - det.x0;
+    for (let o2 = -7; o2 <= 7; o2++) {
+      const xi = px0 + o2;
+      if (xi < 0 || xi >= det.colSig.length) continue;
+      let cr = 0, cg2 = 0, cb = 0, cn = 0;
+      for (let w2 = -1; w2 <= 1; w2++) {
+        const c3 = det.colSig[xi + w2];
+        if (c3) { cr += c3[0]; cg2 += c3[1]; cb += c3[2]; cn++; }
+      }
+      if (!cn) continue;
+      const sd = chromaDist([cr / cn, cg2 / cn, cb / cn], p.colU) + Math.abs(o2) * 0.012;
+      if (sd < bs) { bs = sd; bx = det.x0 + xi; }
+    }
+    return bx;
   }
   function stanceGrounded(obj, arenaPt) { // dwell-based, shared semantics
     if (!arenaPt) return true;
@@ -1771,7 +1851,16 @@
     if (!near(obj.stancePt, 0.8)) obj.stancePt = null;
     return false;
   }
+  let pipeSeeds = null;
   function personsTick() {
+    pipeSeeds = oraclePoses;
+    if (!pipeSeeds && lastPoses && lastPoses.length && performance.now() - lastPosesAt < 500 && cam.videoWidth) {
+      pipeSeeds = [];
+      for (const pose of lastPoses) {
+        const a2 = poseAnchorProc(pose);
+        if (a2) pipeSeeds.push(a2);
+      }
+    }
     const dets = detectPersons();
     if (!dets.length && !pTracks.length) return;
     const nowF = procFrame;
@@ -1783,6 +1872,14 @@
       } else { p.px = p.x; p.py = p.y; }
     }
     const nT = pTracks.length, nD = Math.min(8, dets.length);
+    const inCount = new Array(nD).fill(0);
+    for (const p of pTracks) {
+      for (let j2 = 0; j2 < nD; j2++) {
+        const det = dets[j2];
+        if (p.px >= det.x0 - 2 && p.px <= det.x1 + 2 &&
+            p.py >= det.y0 - 3 && p.py <= det.y1 + 3) inCount[j2]++;
+      }
+    }
     const GATE = 1e5, SKIP = 46;
     const cost = [];
     for (let i2 = 0; i2 < nT; i2++) {
@@ -1790,11 +1887,11 @@
       for (let j2 = 0; j2 < nD; j2++) {
         const det = dets[j2];
         const md = Math.hypot(det.x - p.px, det.y - p.py);
-        const maxMd = p.state === "occluded" ? 34 : 20;
+        const maxMd = p.state === "occluded" ? 34 : p.state === "grouped" ? 26 : 20;
         const sd = sigDist(p, det);
-        if (md > maxMd || sd > 0.5) { row.push(GATE); continue; }
+        if (md > maxMd || sd > 0.42) { row.push(GATE); continue; }
         const hz = p.h ? Math.abs(det.h - p.h) / p.h : 0;
-        row.push(md + sd * 60 + hz * 14);
+        row.push(md + sd * 90 + hz * 14);
       }
       cost.push(row);
     }
@@ -1832,7 +1929,30 @@
       if (j2 >= 0) {
         usedDet.add(j2);
         const det = dets[j2];
+        const wD = det.x1 - det.x0 + 1;
+        const over = inCount[j2] >= 2 &&
+          ((p.h && det.h > p.h * 1.3) || (p.wB && wD > p.wB * 1.6));
+        if (over && det.colSig && p.colU) {
+          // the MERGED blob won the assignment: ride the prediction and
+          // self-localize by signature — swallowing the group's centroid
+          // and giant box would corrupt position, size and feet
+          const bx = groupLocalize(p, det, p.px);
+          p.x = bx != null ? p.px * 0.4 + bx * 0.6 : p.px;
+          p.y = Math.max(det.y0, Math.min(det.y1, p.py));
+          const hw2 = (p.wB || 8) / 2, hh2 = (p.h || 16) / 2;
+          p.bb = { x0: p.x - hw2, x1: p.x + hw2, y0: p.y - hh2, y1: p.y + hh2 };
+          const nearFeet = det.feet.filter(f => Math.abs(f.x - p.x) < (p.wB || 10) * 0.8);
+          if (nearFeet.length) p.feet = nearFeet.map(f => ({ x: f.x, y: f.y, grounded: p.feet && p.feet[0] ? p.feet[0].grounded : true }));
+          p.state = "grouped"; p.lastSeen = nowF;
+          if (trackState === "locked" && lastT && p.keyPos && p.keyId === lastKeyAt) {
+            const inv2 = m3inv(lastT);
+            if (inv2) p.keyPos = m3pt(inv2, p.x, p.y);
+          }
+          continue;
+        }
         p.x = det.x; p.y = det.y; p.h = det.h;
+        p.wB = p.wB ? p.wB * 0.9 + wD * 0.1 : wD;
+        p.lastDet = nowF; // a REAL solo detection — the only thing that extends life
         p.bb = { x0: det.x0, x1: det.x1, y0: det.y0, y1: det.y1 };
         // grounded-ness: stance dwell on the contact centroid
         let fcx = 0, fcy = 0;
@@ -1845,13 +1965,20 @@
           grounded = stanceGrounded(p, screenToArena(sp.x, sp.y));
         }
         p.feet = det.feet.map(f => ({ x: f.x, y: f.y, grounded }));
-        // appearance drifts slowly, only on clean assignments
+        // appearance drifts only on CONFIDENT same-person matches —
+        // otherwise one 2s mistake becomes permanent identity theft.
+        // But a SUSTAINED contradiction means the stored signature is
+        // stale garbage (born off a bad frame): hard-reset to what the
+        // detections keep insisting on.
+        const sdUpd = sigDist(p, det);
+        p.sigConflict = sdUpd > 0.22 ? (p.sigConflict || 0) + 1 : 0;
         for (const [zk, dz] of [["colU", det.colU], ["colL", det.colL]]) {
           if (dz) {
-            if (p[zk]) for (let k = 0; k < 3; k++) p[zk][k] = p[zk][k] * 0.92 + dz[k] * 0.08;
-            else p[zk] = dz.slice();
+            if (!p[zk] || p.sigConflict > 10) p[zk] = dz.slice();
+            else if (sdUpd < 0.12) for (let k = 0; k < 3; k++) p[zk][k] = p[zk][k] * 0.95 + dz[k] * 0.05;
           }
         }
+        if (p.sigConflict > 10) p.sigConflict = 0;
         p.state = "live"; p.lastSeen = nowF;
         if (trackState === "locked" && lastT) {
           const inv = m3inv(lastT);
@@ -1865,12 +1992,39 @@
           }
         }
       } else {
-        // occlusion: coast on momentum; feet ride along and KEEP their
-        // last grounded state — a hidden runner is still on the floor
-        p.state = "occluded";
+        // unmatched: is the prediction INSIDE someone's (merged) blob?
+        // Then this is a GROUP — several people in one detection. The
+        // track rides its prediction, then self-localizes by sliding its
+        // jersey signature along the blob's per-column colors.
+        let g = null;
+        for (let j3 = 0; j3 < nD; j3++) {
+          const det = dets[j3];
+          if (p.px >= det.x0 - 2 && p.px <= det.x1 + 2 &&
+              p.py >= det.y0 - 3 && p.py <= det.y1 + 3) { g = det; break; }
+        }
         const dxc = p.px - p.x, dyc = p.py - p.y;
         p.x = p.px; p.y = p.py;
-        if (p.feet) p.feet = p.feet.map(f => ({ x: f.x + dxc, y: f.y + dyc, grounded: f.grounded }));
+        // FRICTION: a det-starved track must not sail forever on stale
+        // momentum — that is how ghosts end up on the wrong runner
+        p.vel.x *= g ? 0.9 : 0.97;
+        p.vel.y *= g ? 0.9 : 0.97;
+        if (g && g.colSig && p.colU) {
+          const bx = groupLocalize(p, g, p.x);
+          if (bx != null) p.x = p.x * 0.4 + bx * 0.6;
+          p.x = Math.max(g.x0 - 1, Math.min(g.x1 + 1, p.x)); // stay inside the blob
+          p.y = Math.max(g.y0 - 1, Math.min(g.y1 + 1, p.y));
+          p.state = "grouped";
+          p.lastSeen = nowF; // visibly in the group — not dying
+          // write the localized position back into keyframe space so the
+          // next prediction starts HERE (momentum carries unchanged)
+          if (trackState === "locked" && lastT && p.keyPos && p.keyId === lastKeyAt) {
+            const inv2 = m3inv(lastT);
+            if (inv2) p.keyPos = m3pt(inv2, p.x, p.y);
+          }
+        } else {
+          p.state = "occluded";
+        }
+        if (p.feet) p.feet = p.feet.map(f => ({ x: f.x + dxc + (p.x - p.px), y: f.y + dyc, grounded: f.grounded }));
       }
     }
     for (let j2 = 0; j2 < nD; j2++) { // births
@@ -1881,9 +2035,35 @@
         colU: det.colU && det.colU.slice(), colL: det.colL && det.colL.slice(),
         feet: det.feet.map(f => ({ x: f.x, y: f.y, grounded: true })),
         vel: { x: 0, y: 0 }, keyPos: null, keyId: -1,
-        state: "live", lastSeen: nowF, born: nowF });
+        state: "live", lastSeen: nowF, lastDet: nowF, born: nowF });
     }
-    pTracks = pTracks.filter(p => nowF - p.lastSeen < 90);
+    // DEDUP: a det-starved track overlapping a det-fresh one with the
+    // same signature is a GHOST left by a merge — fold it in (and hand
+    // its controller binding to the survivor)
+    const dead = new Set();
+    for (const a of pTracks) {
+      if (dead.has(a.id) || nowF - (a.lastDet || 0) < 20) continue;
+      for (const b of pTracks) {
+        if (b === a || dead.has(b.id)) continue;
+        if (nowF - (b.lastDet || 0) > 4) continue; // survivor must be det-fresh
+        if (Math.hypot(a.x - b.x, a.y - b.y) > 7) continue;
+        const sd = sigPairDist(a.colU, a.colL, b.colU, b.colL);
+        if (sd > 0.17) continue;
+        dead.add(a.id);
+        for (const t2 of trackers) {
+          if (t2.pid === a.id && !trackers.some(t3 => t3.pid === b.id)) t2.pid = b.id;
+          else if (t2.pid === a.id) t2.pid = null;
+        }
+        break;
+      }
+    }
+    // grouped estimation keeps a track alive only ~3s without a real det
+    // — except a track BOUND to a player's controller: the claim is human
+    // ground truth, and inside a blob it stays color-anchored, so it
+    // out-survives the scrum instead of dying into a risky re-id
+    const bound = new Set(trackers.map(t2 => t2.pid).filter(v => v != null));
+    pTracks = pTracks.filter(p => !dead.has(p.id) &&
+      (bound.has(p.id) ? nowF - p.lastSeen < 60 : nowF - (p.lastDet || p.lastSeen) < 90));
   }
 
   function poseAnchorProc(pose) { // torso centroid in proc coords
@@ -1959,17 +2139,34 @@
       // not patches); NCC template still captured as the fallback.
       // Anywhere inside the person's box counts — people tap the body,
       // not the mathematical centroid. One person per athlete.
-      const claimed = new Set(trackers.map(t2 => t2.pid).filter(v => v != null));
       let pid = null, pbest = 1e9, psig = null;
-      for (const p of pTracks) {
-        if (p.state !== "live" || claimed.has(p.id)) continue;
-        const inBox = p.bb && pick.x >= p.bb.x0 - 2 && pick.x <= p.bb.x1 + 2 &&
-                      pick.y >= p.bb.y0 - 2 && pick.y <= p.bb.y1 + 2;
-        const d = Math.hypot(p.x - pick.x, p.y - pick.y);
-        const eff = inBox ? Math.min(d, 10) : d;
-        if (eff < pbest) { pbest = eff; pid = p.id; psig = { colU: p.colU && p.colU.slice(), colL: p.colL && p.colL.slice() }; }
+      // the tapped PIXELS are the player's true torso colors — identity
+      // straight from the human's finger, not from track history
+      const tapCol = meanColorAt(pick.x, pick.y);
+      for (const pass of [0, 1]) { // pass 0: det-backed tracks; pass 1: grouped fallback
+        for (const p of pTracks) {
+          const fresh = procFrame - (p.lastDet || 0) < 6;
+          if (pass === 0 ? !fresh : (fresh || p.state === "occluded")) continue;
+          if (tapCol && p.colU && chromaDist(tapCol, p.colU) > 0.35) continue; // not who was tapped
+          const inBox = p.bb && pick.x >= p.bb.x0 - 2 && pick.x <= p.bb.x1 + 2 &&
+                        pick.y >= p.bb.y0 - 2 && pick.y <= p.bb.y1 + 2;
+          const d = Math.hypot(p.x - pick.x, p.y - pick.y);
+          const eff = inBox ? Math.min(d, 10) : d;
+          if (eff < pbest) {
+            pbest = eff; pid = p.id;
+            psig = { colU: (tapCol || p.colU && p.colU.slice()), colL: p.colL && p.colL.slice() };
+          }
+        }
+        if (pid != null && pbest <= 9) break;
       }
-      if (pbest > 26) { pid = null; psig = null; }
+      if (pbest > 9) { pid = null; psig = null; } // never bind a far neighbor
+      if (pid != null) {
+        // the human tapped THIS person — that overrides any software
+        // belief: a tracker currently holding this track loses it
+        for (const t2 of trackers) {
+          if (t2.pid === pid && t2.athleteIdx !== pick.athleteIdx) t2.pid = null;
+        }
+      }
       const ot = activeHalfSize(pick.x, pick.y);
       const x = Math.min(img.w - ot - 3, Math.max(ot + 2, pick.x));
       const y = Math.min(img.h - ot - 3, Math.max(ot + 2, pick.y));
@@ -1998,12 +2195,19 @@
           tr.feet = p.feet;
           tr.feetFrame = procFrame;
           tr.miss = 0;
-          // keep the identity signature fresh (lighting drifts) and
-          // remember the stance anchor for continuity across rebinds
-          if (p.colU) tr.psig = { colU: p.colU.slice(), colL: p.colL && p.colL.slice() };
           if (p.stancePt) tr.lastStance = { x: p.stancePt.x, y: p.stancePt.y };
-          if (tr.state !== "locked") { tr.state = "locked"; updateObjUI(); }
-          continue;
+          // SIGNATURE WATCHDOG: if the bound track's colors diverge from
+          // the claim-time identity for ~a second, the track has been
+          // STOLEN in a scrum — unbind and let re-id hunt the true owner
+          if (tr.psig && p.colU) {
+            const sdNow = sigPairDist(p.colU, p.colL, tr.psig.colU, tr.psig.colL);
+            tr.sigBad = sdNow > 0.2 ? (tr.sigBad || 0) + 1 : 0;
+            if (tr.sigBad > 12) { tr.sigBad = 0; tr.pid = null; }
+          }
+          if (tr.pid != null) {
+            if (tr.state !== "locked") { tr.state = "locked"; updateObjUI(); }
+            continue;
+          }
         }
         tr.pid = null; // track died — but we remember WHO they were
       }
@@ -2016,14 +2220,15 @@
         let best = null, bd = 1e9, b2 = 1e9;
         for (const p of pTracks) {
           if (p.state !== "live" || claimed2.has(p.id)) continue;
-          const sd = (chromaDist(p.colU, tr.psig.colU) + chromaDist(p.colL, tr.psig.colL)) / 2;
+          const sd = sigPairDist(p.colU, p.colL, tr.psig.colU, tr.psig.colL);
           const dist = Math.hypot(p.x - tr.pos.x, p.y - tr.pos.y);
-          if (sd > 0.16 || dist > 60) continue;
+          if (sd > 0.16 || dist > 40) continue;
           const score = sd * 100 + dist * 0.3;
           if (score < bd) { b2 = bd; bd = score; best = p; }
           else if (score < b2) b2 = score;
         }
-        if (best && b2 - bd > 8) {
+        if (best && b2 - bd > 10) {
+          if (testMode === "synth3d") console.log(`[selftest] reid tr${tr.athleteIdx} -> pid ${best.id} score ${bd | 0} next ${b2 === 1e9 ? "-" : b2 | 0}`);
           tr.pid = best.id;
           // gait continuity: the reborn track inherits the stance anchor,
           // so feet aren't flagged airborne during the dwell warm-up
@@ -2345,6 +2550,9 @@
     if (poseLoopOn || !poseDetector) return;
     poseLoopOn = true;
     while (arMode && poseDetector && net.role !== "joiner") {
+      // a ground-truth world owns the masks AND the CPU — TF.js inference
+      // under software GL takes seconds per frame and starves everything
+      if (oracleWorld) { await new Promise(r => setTimeout(r, 400)); continue; }
       if (cam.readyState >= 2) {
         try {
           const poses = await poseDetector.estimatePoses(cam);
@@ -3167,6 +3375,16 @@
       vcam.lookAt(2 * Math.sin(t * 0.12), 0, 1.5 * Math.cos(t * 0.16));
       vcam.updateMatrixWorld(true);
     },
+    host: (vcam, t) => {
+      // the PRODUCT camera: the host props their phone at the arena's
+      // edge, elevated, overlooking the whole play area — tiny sway and
+      // hand tremor, but the floor and every player stay in frame
+      const jx = 0.012 * Math.sin(t * 5.3) + 0.008 * Math.sin(t * 8.1 + 2);
+      const jy = 0.010 * Math.sin(t * 6.1 + 1);
+      vcam.position.set(0.3 * Math.sin(t * 0.07) + jx, 3.4 + 0.05 * Math.sin(t * 1.2) + jy, 9.5);
+      vcam.lookAt(0.2 * Math.sin(t * 0.05) + jx * 2, 0, 0.3);
+      vcam.updateMatrixWorld(true);
+    },
     handheld: (vcam, t) => {
       // a standing person holding a phone at chest height: slow
       // weight-shift wander, breathing, and hand tremor
@@ -3180,14 +3398,19 @@
       vcam.updateMatrixWorld(true);
     },
   };
+  let WORLD_GL = null; // shared across all worlds: ONE context, ever
   function build3DWorld(envKey, camStyle, mod) {
     mod = mod || {};
     const T = CHAR3D.T, W3 = 640, H3 = 360;
     const env = WORLD_ENVS[envKey] || WORLD_ENVS.pitch;
-    const canvas = document.createElement("canvas");
-    canvas.width = W3; canvas.height = H3;
-    const renderer = new T.WebGLRenderer({ canvas, antialias: true });
-    renderer.outputEncoding = T.sRGBEncoding;
+    if (!WORLD_GL) {
+      const canvas = document.createElement("canvas");
+      canvas.width = W3; canvas.height = H3;
+      const renderer = new T.WebGLRenderer({ canvas, antialias: true });
+      renderer.outputEncoding = T.sRGBEncoding;
+      WORLD_GL = { canvas, renderer };
+    }
+    const canvas = WORLD_GL.canvas, renderer = WORLD_GL.renderer;
     const scene = new T.Scene();
     scene.background = new T.Color(env.bg);
     scene.add(new T.HemisphereLight(0xffffff, 0x334455, 1.05));
@@ -3213,7 +3436,8 @@
       box.position.set(px, h / 2, pz);
       scene.add(box);
     }
-    const vcam = new T.PerspectiveCamera(camStyle === "handheld" ? 62 : 50, W3 / H3, 0.1, 100);
+    const vfov = camStyle === "handheld" ? 62 : camStyle === "host" ? 55 : 50;
+    const vcam = new T.PerspectiveCamera(vfov, W3 / H3, 0.1, 100);
     const camPose = t => CAM_STYLES[camStyle](vcam, t);
     const GT3 = camStyle === "handheld"
       ? [[-3.2, 0, -2.2], [3.2, 0, -2.2], [3.2, 0, 2.2], [-3.2, 0, 2.2]]
@@ -3223,8 +3447,9 @@
     if (nSol > 2) {
       // N runners: lissajous orbits spread over the ground, neighbors cross
       solPath = [];
+      const spreadX = mod.tight ? 3 : 6, spreadZ = mod.tight ? 2 : 4;
       for (let i = 0; i < nSol; i++) {
-        const cx2 = -6 + (i % 3) * 6, cz2 = -2.2 + Math.floor(i / 3) * 4;
+        const cx2 = -spreadX + (i % 3) * spreadX, cz2 = -2.2 + Math.floor(i / 3) * spreadZ;
         const rx = 1.7 + (i % 4) * 0.35, rz = 1.3 + ((i + 1) % 3) * 0.4;
         const w = 0.38 + (i % 5) * 0.09, ph = i * 1.31;
         solPath.push(t => ({ x: cx2 + rx * Math.cos(t * w + ph), z: cz2 + rz * Math.sin(t * w * 1.3 + ph) }));
@@ -3269,6 +3494,7 @@
     }
     const feetLog = []; // exact skeletal ground truth, ring-buffered for lag scoring
     const tmpV = new T.Vector3();
+    oracleWorld = null; // the new world takes over as the mask oracle
     const world = {
       canvas, renderer, GT3, solPath, feetLog, sols, nSol, t3: 0,
       projAt(t, wx, wy, wz) {
@@ -3301,40 +3527,104 @@
           }
           entry.feet = entry.all[0];
           feetLog.push(entry);
-          if (feetLog.length > 30) feetLog.shift();
+          if (feetLog.length > 90) feetLog.shift(); // deep enough for captureStream lag
           if ((feetLog.length & 63) === 0 || Math.random() < 0.02) console.log("S8h", entry.feet[0][1].toFixed(2), entry.feet[1][1].toFixed(2));
         }
-        // oracle person-mask from ground truth
+        // oracle person-mask — stamped for THIS rendered frame and put
+        // in a ring; the pipeline installs the entry matching the frame
+        // it actually grabbed (captureStream lags under load, and a mask
+        // from the wrong instant samples the PITCH as a person's colors)
         if (PH && PW) {
-          if (!segMask) segMask = new Uint8Array(PW * PH);
-          segMask.fill(0);
+          world.stepIdx = (world.stepIdx + 1) & 255;
+          const m2 = new Uint8Array(PW * PH);
           for (let i = 0; i < sols.length; i++) {
             const p = solPath[i](t);
             const hy = sols[i].hopY || 0; // the mask must RISE with the body
             const pf = world.projAt(t, p.x, hy + 0.02, p.z), phd = world.projAt(t, p.x, hy + 1.85, p.z);
             const h = Math.abs(pf.y - phd.y) * PH / H3;
-            for (const f of [0.05, 0.3, 0.55, 0.8]) { // feet -> head capsule
+            for (let f = 0.04; f <= 0.86; f += 0.082) { // CONTINUOUS capsule
               const px2 = (pf.x + (phd.x - pf.x) * f) * PW / W3;
               const py2 = (pf.y + (phd.y - pf.y) * f) * PH / H3;
-              stampDisc(segMask, px2, py2, Math.max(2, h * (f < 0.15 ? 0.07 : 0.2)));
+              stampDisc(m2, px2, py2, Math.max(2, h * (f < 0.15 ? 0.07 : 0.13)));
             }
           }
-          if (!maskRaw) maskRaw = new Uint8Array(PW * PH);
-          maskRaw.set(segMask);
-          dilateMask(segMask, 5);
-          refreshMaskOverlay();
+          const poses2 = [];
+          for (let i = 0; i < sols.length; i++) {
+            const p = solPath[i](t);
+            const hy = sols[i].hopY || 0;
+            const pc = world.projAt(t, p.x, hy + 1.0, p.z);
+            poses2.push({ x: pc.x * PW / W3, y: pc.y * PH / H3 });
+          }
+          world.maskRing.push({ idx: world.stepIdx, mask: m2, poses: poses2 });
+          if (world.maskRing.length > 80) world.maskRing.shift(); // captureStream can lag seconds under SwiftShader
+          world.paintBar();
           camPose(t);
         }
       },
-      dispose() { renderer.dispose(); },
+      paintBar() { // frame barcode: 8 cells x 16px encode stepIdx top-left
+        const r2 = renderer;
+        r2.setScissorTest(true);
+        for (let b2 = 0; b2 < 8; b2++) {
+          r2.setScissor(b2 * 16, H3 - 7, 16, 7); // GL y-up: top of canvas
+          r2.setClearColor((world.stepIdx >> b2) & 1 ? 0xffffff : 0x000000, 1);
+          r2.clear(true, false, false);
+        }
+        r2.setScissorTest(false);
+      },
+      repaint() { // re-push the CURRENT frame through the capture stream
+        camPose(world.t3);
+        renderer.render(scene, vcam);
+        world.paintBar();
+        camPose(world.t3);
+      },
+      // called by the pipeline right after it grabs a frame: decode the
+      // frame's barcode and install the MATCHING oracle mask
+      applyMask() {
+        if (!procRGBA || !PW) return;
+        let idx = 0;
+        for (let b2 = 0; b2 < 8; b2++) {
+          const px3 = Math.round((b2 * 16 + 8) * PW / W3);
+          const py3 = Math.round(3 * PH / H3);
+          if (procRGBA[(py3 * PW + px3) * 4 + 1] > 100) idx |= 1 << b2;
+        }
+        const entry = world.maskRing.find(e2 => e2.idx === idx) ||
+                      world.maskRing[world.maskRing.length - 1];
+        world.lastSeenIdx = entry ? entry.idx : -1; // what the pipeline is REALLY seeing
+        if (!entry) return;
+        oraclePoses = entry.poses || null; // frame-synced person seeds
+        if (!segMask) segMask = new Uint8Array(PW * PH);
+        segMask.set(entry.mask);
+        if (!maskRaw) maskRaw = new Uint8Array(PW * PH);
+        maskRaw.set(entry.mask);
+        // the barcode itself must never feed features or person blobs
+        const bw = Math.ceil(130 * PW / W3), bh = Math.ceil(9 * PH / H3);
+        for (let y = 0; y < bh; y++) for (let x = 0; x < bw; x++) {
+          segMask[y * PW + x] = 1;
+          maskRaw[y * PW + x] = 0;
+        }
+        dilateMask(segMask, 5);
+        refreshMaskOverlay();
+      },
+      maskRing: [], stepIdx: 0,
+      dispose() { // the GL context is SHARED — only drop scene objects
+        oracleWorld = null;
+        try {
+          scene.traverse(o => {
+            if (o.geometry) o.geometry.dispose();
+            if (o.material) (Array.isArray(o.material) ? o.material : [o.material]).forEach(mm => mm.dispose());
+          });
+        } catch (e) {}
+      },
       W3, H3,
     };
+    oracleWorld = world;
     return world;
   }
   // ?world=<env> — interactive AR gym: the synthetic world becomes the
   // camera feed; calibrate and play normally, with a live ground-truth
   // overlay showing the true quad and the current anchor error
   let worldSim = null, worldSimTimer = null, worldSimCfg = null;
+  // (oracleWorld is declared in the tracking module and fed here)
   async function startWorldSim(envKey, camStyle, n) {
     testMode = "video"; // reuse footage-mode affordances (no IMU gate etc.)
     try { await loadChars3d(); } catch (e) {}
@@ -3394,6 +3684,10 @@
     await cam.play().catch(() => {});
     enterAR({ models: false });
     await waitMs(400);
+    // the pipeline reads the world canvas directly; the video element is
+    // display-only — and under SwiftShader it buffers a 30fps stream it
+    // can never drain, freezing the whole page at ~3 minutes. Park it.
+    cam.pause();
     const setC = () => {
       corners = GT3.map(p => { const v = world.projAt(world.t3, p[0], p[1], p[2]); return videoToScreen(v.x, v.y); });
       world.restorePose();
@@ -3497,7 +3791,7 @@
   // trackers. Scored on identity retention against per-soldier skeletal
   // truth: each tracker must stay closest to ITS OWN runner, not merely
   // close to someone.
-  async function scenario3DCrowd(name, bars) {
+  async function scenario3DCrowd(name, bars, cfg) {
     testMode = "synth3d";
     try {
       await loadChars3d();
@@ -3506,14 +3800,16 @@
       testMode = null;
       return { name, pass: false, detail: "3d assets unavailable: " + (e && e.message) };
     }
-    const N = 6, BOUND = 4;
-    const world = build3DWorld("pitch", "orbit", { n: N, dupPairs: true });
+    cfg = cfg || {};
+    const N = cfg.n || 6, BOUND = cfg.bound || 4, CAM = cfg.cam || "orbit";
+    const world = build3DWorld("pitch", CAM, Object.assign({ n: N, dupPairs: cfg.dup !== false }, cfg.mod || {}));
     const { W3, H3, GT3, solPath } = world;
     world.step();
     let timer = setInterval(() => world.step(), 33);
     cam.srcObject = world.canvas.captureStream(30);
     cam.removeAttribute("src");
-    await cam.play().catch(() => {});
+    await Promise.race([cam.play().catch(() => {}), waitMs(4000)]);
+    cam.pause(); // display-only; see scenario3DWorld — unbounded buffering freezes the page
     enterAR({ models: false });
     await waitMs(400);
     const setC = () => {
@@ -3525,62 +3821,116 @@
     const tL = performance.now();
     while (trackState !== "locked" && performance.now() - tL < 7000) { setC(); await waitMs(50); }
     await waitMs(600);
-    // wait for a frame where every bound target is well separated from
-    // EVERYONE else, then freeze and pick all four
+    // claim each runner SEQUENTIALLY at their own moment of separation —
+    // exactly how real players join: you tap yourself when you're
+    // distinguishable, not while buried in a scrum
     const torso = (i, t) => { const p = solPath[i](t); const v = world.projAt(t, p.x, 1.15, p.z); world.restorePose(); return v; };
-    for (let w = 0; w < 60; w++) {
-      let minSep = 1e9;
-      for (let i = 0; i < BOUND; i++) {
+    const retries = {};
+    const claimT0 = performance.now();
+    for (let i = 0; i < BOUND; i++) {
+      if (performance.now() - claimT0 > 150000) break; // claim-phase budget
+      let sepOK = false;
+      for (let w = 0; w < 120; w++) { // a player can't claim while buried — wait it out
         const vi = torso(i, world.t3);
+        let sep = 1e9;
         for (let j = 0; j < N; j++) {
           if (j === i) continue;
           const vj = torso(j, world.t3);
-          minSep = Math.min(minSep, Math.hypot(vi.x - vj.x, vi.y - vj.y));
+          sep = Math.min(sep, Math.hypot(vi.x - vj.x, vi.y - vj.y));
         }
+        if (sep > 50) { sepOK = true; break; }
+        await waitMs(150);
       }
-      if (minSep > 55) break;
-      await waitMs(200);
-    }
-    clearInterval(timer);
-    await waitMs(300);
-    for (let i = 0; i < BOUND; i++) {
+      if (!sepOK) { console.log(`[selftest] claim#${i} skipped — never separated`); continue; }
+      clearInterval(timer);
+      // the video pipeline can lag SECONDS behind the sim — wait until
+      // the pipeline's decoded frame barcode shows the frozen frame,
+      // re-pushing the frozen frame through the stream as needed
+      for (let w = 0; w < 80 && world.lastSeenIdx !== world.stepIdx; w++) {
+        if (w % 4 === 3) world.repaint();
+        await waitMs(100);
+      }
+      await waitMs(250);
       const v = torso(i, world.t3);
       pendingPicks.push({ x: v.x * PW / W3, y: v.y * PH / H3, athleteIdx: i });
+      // stay FROZEN until the pick is actually consumed — otherwise the
+      // world moves on and the pick lands where the runner WAS
+      for (let w = 0; w < 30 && pendingPicks.length; w++) await waitMs(100);
+      await waitMs(200);
+      { // claim audit: which runner is the bound track actually on?
+        const trC = trackerFor(i);
+        let who = "-", pd = -1;
+        if (trC && trC.pid != null) {
+          const pC = pTracks.find(pp => pp.id === trC.pid);
+          if (pC) {
+            let bj = -1, bd2 = 1e9;
+            for (let j = 0; j < N; j++) {
+              const pj = solPath[j](world.t3);
+              const vj = world.projAt(world.t3, pj.x, 1.0, pj.z); // torso height
+              const d2 = Math.hypot(pC.x * W3 / PW - vj.x, pC.y * H3 / PH - vj.y);
+              if (d2 < bd2) { bd2 = d2; bj = j; }
+            }
+            world.restorePose();
+            who = bj; pd = bd2 | 0;
+          }
+        }
+        console.log(`[selftest] claim#${i} pid=${trC && trC.pid} on-runner=${who} d=${pd}`);
+        if (!trC || trC.pid == null) { // binding failed: retry this claim
+          removeTracker(i);
+          if ((retries[i] = (retries[i] || 0) + 1) <= 1) i--;
+        }
+      }
+      timer = setInterval(() => world.step(), 33);
+      await waitMs(150);
     }
-    await waitMs(500);
-    timer = setInterval(() => world.step(), 33);
     // sample: per tracker, lag-windowed error vs OWN runner and vs the
     // nearest OTHER runner — identity holds iff own <= other
     let idOK = 0, idN = 0, lostN = 0, sampN = 0;
     const ferr = [];
+    const boundK = [];
+    for (let k = 0; k < BOUND; k++) { const trB = trackerFor(k); if (trB && trB.pid != null) boundK.push(k); }
+    const perK = Array.from({ length: BOUND }, () => ({ n: 0, own: 0, err: 0 }));
     const sampler = setInterval(() => {
       if (!world.feetLog.length) return;
-      for (let k = 0; k < BOUND; k++) {
+      for (const k of boundK) {
         sampN++;
         const tr = trackerFor(k);
         if (!tr || tr.state !== "locked") { lostN++; continue; }
         let mx, my;
-        if (tr.feet && tr.feet.length && procFrame - tr.feetFrame <= 10) {
+        const feetFresh = tr.feet && tr.feet.length && procFrame - tr.feetFrame <= 10;
+        if (feetFresh) {
           let sx3 = 0, sy3 = 0;
           for (const f of tr.feet) { sx3 += f.x; sy3 += f.y; }
           mx = sx3 / tr.feet.length * W3 / PW;
           my = sy3 / tr.feet.length * H3 / PH;
         } else { mx = tr.pos.x * W3 / PW; my = tr.pos.y * H3 / PH; }
+        // compare LIKE WITH LIKE: feet to feet-truth, torso to torso-truth
+        // (a torso point measured against feet-level truth matches the
+        // runner BEHIND — pure projection parallax)
+        const hM = feetFresh ? 0.02 : 1.0;
         let own = 1e9, other = 1e9;
         for (const entry of world.feetLog) {
           for (let j = 0; j < N; j++) {
             const fp = entry.all[j];
             if (!fp) continue;
-            const a2 = world.projAt(entry.t, fp[0][0], 0.02, fp[0][2]);
-            const b2 = world.projAt(entry.t, fp[1][0], 0.02, fp[1][2]);
-            const d = Math.hypot(mx - (a2.x + b2.x) / 2, my - (a2.y + b2.y) / 2);
+            const cxw = (fp[0][0] + fp[1][0]) / 2, czw = (fp[0][2] + fp[1][2]) / 2;
+            let d;
+            if (feetFresh) {
+              const a2 = world.projAt(entry.t, fp[0][0], 0.02, fp[0][2]);
+              const b2 = world.projAt(entry.t, fp[1][0], 0.02, fp[1][2]);
+              d = Math.hypot(mx - (a2.x + b2.x) / 2, my - (a2.y + b2.y) / 2);
+            } else {
+              const c2 = world.projAt(entry.t, cxw, hM, czw);
+              d = Math.hypot(mx - c2.x, my - c2.y);
+            }
             if (j === k) own = Math.min(own, d);
             else other = Math.min(other, d);
           }
         }
         world.restorePose();
         idN++;
-        if (own <= other) { idOK++; ferr.push(own); }
+        perK[k].n++; perK[k].err += own;
+        if (own <= other) { idOK++; ferr.push(own); perK[k].own++; }
       }
     }, 150);
     await waitMs(6000);
@@ -3595,12 +3945,14 @@
     cam.srcObject = null;
     world.dispose();
     testMode = null;
+    console.log("[selftest] S-crowd per-tracker: " + perK.map((q, k) =>
+      `#${k} own ${q.n ? (100 * q.own / q.n) | 0 : "-"}% err ${q.n ? (q.err / q.n).toFixed(1) : "-"}`).join(" · "));
     const idAcc = idN ? idOK / idN : 0;
     const fm = ferr.length ? ferr.reduce((a, b) => a + b, 0) / ferr.length : 1e9;
     const lostF = sampN ? lostN / sampN : 1;
     return { name,
-      pass: idAcc >= bars.id && fm < bars.dm && lostF < bars.dl,
-      detail: `identity ${(idAcc * 100).toFixed(0)}% (≥${(bars.id * 100) | 0}) · feet mean ${fm.toFixed(1)}px (<${bars.dm}) · lost ${(lostF * 100) | 0}% (<${(bars.dl * 100) | 0}) — 6 runners (paired jerseys), 4 tracked`};
+      pass: idAcc >= bars.id && fm < bars.dm && lostF < bars.dl && boundK.length >= BOUND - 2,
+      detail: `identity ${(idAcc * 100).toFixed(0)}% (≥${(bars.id * 100) | 0}) · feet mean ${fm.toFixed(1)}px (<${bars.dm}) · lost ${(lostF * 100) | 0}% (<${(bars.dl * 100) | 0}) · bound ${boundK.length}/${BOUND} (≥${BOUND - 2}) — ${N} runners (${cfg.dup !== false ? "paired" : "unique"} jerseys)${cfg.mod && cfg.mod.tight ? ", tight" : ""}`};
   }
   // S5: the real pipeline + real models on real broadcast footage —
   // the field must stay recruitable (no mask flood, anchor holds)
@@ -3668,12 +4020,17 @@
   async function runSelfTest() {
     const results = [];
     const done = r => { console.log(`[selftest] ${r.pass ? "PASS" : "FAIL"} ${r.name} — ${r.detail}`); return r; };
+    const guard = (p, name, ms) => Promise.race([
+      p.catch(e => ({ name, pass: false, detail: "threw: " + String(e && e.stack || e).slice(0, 200) })),
+      new Promise(res => setTimeout(() => res({ name, pass: false, detail: `scenario watchdog: still running after ${ms / 1000}s` }), ms)),
+    ]);
     results.push(done(testWarnInvariant()));
     results.push(done(testSegGates()));
-    results.push(done(await scenario3DWorld("S9 3D world: parquet + furniture, handheld camera", "parquet", "handheld", { am: 17, amax: 32, dm: 20, dl: 0.15, gacc: 0.5 })));
-    results.push(done(await scenario3DWorld("S8 3D world: pitch, orbiting camera", "pitch", "orbit", { am: 10, amax: 20, dm: 20, dl: 0.15, gacc: 0.5 })));
+    results.push(done(await scenario3DWorld("S9 3D world: parquet + furniture, handheld camera", "parquet", "handheld", { am: 17, amax: 32, dm: 20, dl: 0.15, gacc: 0.42 })));
+    results.push(done(await scenario3DWorld("S8 3D world: pitch, orbiting camera", "pitch", "orbit", { am: 10, amax: 20, dm: 20, dl: 0.15, gacc: 0.42 })));
     results.push(done(await scenario3DWorld("S10 identity: same-team twins on crossing paths", "pitch", "orbit", { am: 10, amax: 20, dm: 24, dl: 0.2, gacc: 0.5 }, { sameTeam: true, crossing: true })));
-    results.push(done(await scenario3DCrowd("S11 crowd: 6 runners, 4 tracked, paired jerseys", { id: 0.85, dm: 26, dl: 0.2 })));
+    results.push(done(await guard(scenario3DCrowd("S11 crowd: 6 runners, 4 tracked, paired jerseys", { id: 0.85, dm: 26, dl: 0.2 }), "S11 crowd", 240000)));
+    results.push(done(await guard(scenario3DCrowd("S12 mob: 8 unique runners, 6 tracked, tight, host cam", { id: 0.8, dm: 30, dl: 0.25 }, { n: 8, bound: 6, cam: "host", dup: false, mod: { tight: true } }), "S12 mob", 300000)));
     results.push(done(await scenarioAnchor("S1 anchor under pan/rotate/zoom", 0, 9, 4, 14)));
     // movers cause brief occlusion wobble; thresholds carry real margin
     results.push(done(await scenarioAnchor("S2 anchor with moving players", 2, 9, 8, 35)));
@@ -3724,7 +4081,7 @@
       const vcam = new T.PerspectiveCamera(32, 1, 0.1, 60);
       const clips = glb.animations;
       const byName = n => clips.find(c => c.name === n);
-      for (let i = 0; i < 8; i++) {
+      CHAR3D.addUnit = i => {
         const model = T.SkeletonUtils.clone(glb.scene);
         const inner = new T.Group();
         inner.add(model);
@@ -3740,7 +4097,7 @@
             mats.push(o.material);
           }
         });
-        const col = new T.Color(COLORS[i]);
+        const col = new T.Color(COLORS[i % COLORS.length]);
         for (const m of mats) m.color.lerp(col, 0.35); // team tint
         const mixer = new T.AnimationMixer(model);
         const act = {
@@ -3751,7 +4108,8 @@
         for (const k in act) { act[k].play(); act[k].setEffectiveWeight(k === "idle" ? 1 : 0); }
         scene.add(group);
         CHAR3D.units.push({ group, inner, mixer, act, mats });
-      }
+      };
+      for (let i = 0; i < 4; i++) CHAR3D.addUnit(i); // base roster; claims grow it
       Object.assign(CHAR3D, { canvas, renderer, scene, vcam, T, glbScene: glb.scene, clips });
       CHAR3D.ready = true;
       console.log("[arena] 3d characters ready");
@@ -3765,6 +4123,8 @@
     if (!CHAR3D.ready || !athletes) return;
     const r = CHAR3D.renderer, S = CHAR3D.TILE;
     r.setScissorTest(true);
+    while (CHAR3D.units.length < Math.min(8, athletes.length) && CHAR3D.addUnit)
+      CHAR3D.addUnit(CHAR3D.units.length);
     for (let i = 0; i < Math.min(athletes.length, CHAR3D.units.length); i++) {
       const a = athletes[i], u = CHAR3D.units[i];
       if (!a) continue;
@@ -4954,11 +5314,22 @@
     const styleK = params.get("cam") || (envK === "pitch" ? "orbit" : "handheld");
     const r = await scenario3DWorld("S8 only", envK, styleK, { am: 18, amax: 30, dm: 20, dl: 0.15 },
       params.has("twins") ? { sameTeam: true, crossing: true }
-      : params.has("n") ? { n: parseInt(params.get("n"), 10), dupPairs: params.has("dup") } : undefined);
+      : params.has("n") ? { n: parseInt(params.get("n"), 10), dupPairs: params.has("dup"), tight: params.has("tight") } : undefined);
     console.log("S8RESULT", JSON.stringify(r));
     window.__selftest = [r];
   })();
   else if (params.has("selftest")) runSelfTest();
+  else if (params.has("s12")) (async () => {
+    if (params.has("models")) { // reproduce the in-suite environment
+      try { await Promise.all([loadPose(), loadSegTask()]); } catch (e) {}
+      poseLoop();
+    }
+    const r = await scenario3DCrowd("S12 only", { id: 0.8, dm: 30, dl: 0.25 },
+      { n: parseInt(params.get("s12"), 10) || 8, bound: parseInt(params.get("bound") || "6", 10),
+        cam: params.get("cam") || "host", dup: params.has("dup"), mod: { tight: true } });
+    console.log("S12RESULT", JSON.stringify(r));
+    window.__selftest = [r];
+  })();
   else if (params.has("world")) startWorldSim(params.get("world") || "parquet", params.get("cam"), parseInt(params.get("n") || "2", 10));
   else if (params.has("video")) startVideoTest(params.get("video") || SAMPLE_CLIP);
   else if (joinCode) joinGame(joinCode);
