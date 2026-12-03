@@ -533,14 +533,13 @@
         if (onPerson && typeof athletes !== "undefined" && athletes.length) {
           while (slot < athletes.length &&
                  (trackerFor(slot) || pendingPicks.some(q => q.athleteIdx === slot))) slot++;
-          if (slot >= athletes.length) slot = 0;
+          if (slot >= athletes.length) slot = athletes.length < 8 ? addAthlete() : 0;
         }
         pendingPicks.push({ x: p.x, y: p.y, athleteIdx: slot });
-        // stay in claim mode while unbound athletes AND unclaimed people remain
+        // stay in claim mode while there are unclaimed people and room (8 max)
         const boundN = trackers.length + pendingPicks.length;
         const liveN = pTracks.filter(pp => pp.state === "live").length;
-        hostPicking = onPerson &&
-          typeof athletes !== "undefined" && boundN < athletes.length && boundN < liveN;
+        hostPicking = onPerson && boundN < Math.min(8, liveN);
         updateObjUI();
       }
       return;
@@ -1866,11 +1865,12 @@
           }
         }
       } else {
-        // occlusion: coast on momentum; feet ride along, flagged airborne
+        // occlusion: coast on momentum; feet ride along and KEEP their
+        // last grounded state — a hidden runner is still on the floor
         p.state = "occluded";
         const dxc = p.px - p.x, dyc = p.py - p.y;
         p.x = p.px; p.y = p.py;
-        if (p.feet) p.feet = p.feet.map(f => ({ x: f.x + dxc, y: f.y + dyc, grounded: false }));
+        if (p.feet) p.feet = p.feet.map(f => ({ x: f.x + dxc, y: f.y + dyc, grounded: f.grounded }));
       }
     }
     for (let j2 = 0; j2 < nD; j2++) { // births
@@ -1998,8 +1998,10 @@
           tr.feet = p.feet;
           tr.feetFrame = procFrame;
           tr.miss = 0;
-          // keep the identity signature fresh (lighting drifts)
+          // keep the identity signature fresh (lighting drifts) and
+          // remember the stance anchor for continuity across rebinds
           if (p.colU) tr.psig = { colU: p.colU.slice(), colL: p.colL && p.colL.slice() };
+          if (p.stancePt) tr.lastStance = { x: p.stancePt.x, y: p.stancePt.y };
           if (tr.state !== "locked") { tr.state = "locked"; updateObjUI(); }
           continue;
         }
@@ -2023,6 +2025,9 @@
         }
         if (best && b2 - bd > 8) {
           tr.pid = best.id;
+          // gait continuity: the reborn track inherits the stance anchor,
+          // so feet aren't flagged airborne during the dwell warm-up
+          if (tr.lastStance && !best.stancePt) best.stancePt = tr.lastStance;
           tr.prev = tr.pos;
           tr.pos = { x: best.x, y: best.y };
           tr.feet = best.feet; tr.feetFrame = procFrame; tr.miss = 0;
@@ -3707,7 +3712,7 @@
       const glb = await new Promise((res, rej) =>
         new T.GLTFLoader().load("https://threejs.org/examples/models/gltf/Soldier.glb", res, undefined, rej));
       const canvas = document.createElement("canvas");
-      canvas.width = CHAR3D.TILE * 4; canvas.height = CHAR3D.TILE;
+      canvas.width = CHAR3D.TILE * 8; canvas.height = CHAR3D.TILE;
       const renderer = new T.WebGLRenderer({ canvas, alpha: true, antialias: true });
       renderer.setClearColor(0x000000, 0);
       renderer.outputEncoding = T.sRGBEncoding;
@@ -3719,7 +3724,7 @@
       const vcam = new T.PerspectiveCamera(32, 1, 0.1, 60);
       const clips = glb.animations;
       const byName = n => clips.find(c => c.name === n);
-      for (let i = 0; i < 4; i++) {
+      for (let i = 0; i < 8; i++) {
         const model = T.SkeletonUtils.clone(glb.scene);
         const inner = new T.Group();
         inner.add(model);
@@ -3760,7 +3765,7 @@
     if (!CHAR3D.ready || !athletes) return;
     const r = CHAR3D.renderer, S = CHAR3D.TILE;
     r.setScissorTest(true);
-    for (let i = 0; i < 4; i++) {
+    for (let i = 0; i < Math.min(athletes.length, CHAR3D.units.length); i++) {
       const a = athletes[i], u = CHAR3D.units[i];
       if (!a) continue;
       const spd = Math.hypot(a.vx || 0, a.vy || 0) / Math.max(1, tile); // tiles/s
@@ -4096,7 +4101,9 @@
   let painLevel = 0, shakeT = 0;
 
   const NAMES = ["YOU", "VEGA", "CRUZ", "MOSS"];
-  const COLORS = ["#ffc93d", "#5ec8e5", "#b98ef0", "#7fd98a"];
+  const EXTRA_NAMES = ["IVY", "ASH", "REX", "NOX"]; // claimed-player slots 5-8
+  const COLORS = ["#ffc93d", "#5ec8e5", "#b98ef0", "#7fd98a",
+                  "#ff8a5c", "#5cffb8", "#e05c9a", "#cfd2d8"];
   const SKINS = ["#e8b48a", "#8a5a3b", "#c98f6a", "#5f3d28"];
   // AI skill: reaction time, how far ahead they read the pattern, decision noise
   const SKILLS = [
@@ -4127,6 +4134,23 @@
     calm = true; calmT = 1.2; patT = 0; speed = 1;
     if (net.role === "host") for (const c of net.conns) athletes[c.slot].name = "P" + (c.slot + 1);
     buildRoster();
+  }
+
+  // a real-world player claimed beyond the base roster gets a new slot
+  function addAthlete() {
+    if (!athletes || athletes.length >= 8) return 0;
+    const i = athletes.length;
+    athletes.push({
+      name: EXTRA_NAMES[i - 4] || "P" + (i + 1), idx: i,
+      color: COLORS[i % COLORS.length], skin: SKINS[i % SKINS.length],
+      x: ox + tile * (COLS / 2 + (i - 5.5)), y: oy + tile * (ROWS / 2),
+      vx: 0, vy: 0, face: 0, pts: START_POINTS, alive: true,
+      ai: true, skill: { think: 0.16, depth: 3, noise: 4 },
+      think: 0, tx: 0, ty: 0, lunge: 0, collapse: 0, hurt: 0, dmgCd: 0,
+      jump: 0,
+    });
+    buildRoster();
+    return i;
   }
 
   // ---- HUD ----
