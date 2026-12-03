@@ -353,6 +353,7 @@
     <button class="mini" data-world="parquet">🌍 Parquet</button>
     <button class="mini" data-world="asphalt">🌍 Asphalt</button>
     <button class="mini" data-world="pitch" data-cam="orbit">🌍 Pitch·orbit</button>
+    <button class="mini" data-world="pitch" data-cam="host" data-n="6">🌍 Crowd·host</button>
   </div>
   <div class="btn-row lab-row" id="clipRow"></div>
 </div>
@@ -2879,11 +2880,40 @@
     const code = prompt("Session code (4 letters, from the host's screen):");
     if (code && code.trim()) joinGame(code.trim());
   });
+
+  // end-to-end claim-flow hook for the headless probe: simulates the
+  // real gesture sequence (🎯, then a tap on each unclaimed person)
+  window.__claimTest = async () => {
+    const sleep = ms => new Promise(r => setTimeout(r, ms));
+    document.getElementById("objBtn").click();
+    await sleep(400);
+    const out = { taps: 0, athletes0: athletes.length };
+    for (let round = 0; round < 8; round++) {
+      const claimed = new Set(trackers.map(t2 => t2.pid).filter(v => v != null));
+      const p = pTracks.find(pp => pp.state !== "occluded" && !claimed.has(pp.id) &&
+                                   procFrame - (pp.lastDet || 0) < 6);
+      if (!p || !hostPicking) break;
+      const M = procToScreenMat();
+      const sp = m3pt(M, p.x, p.y);
+      canvas.dispatchEvent(new PointerEvent("pointerdown", { clientX: sp.x, clientY: sp.y, bubbles: true }));
+      out.taps++;
+      console.log("[claimtest] tap", round, "at", sp.x | 0, sp.y | 0);
+      await sleep(900);
+    }
+    await sleep(600);
+    out.bound = trackers.map(t2 => ({ a: t2.athleteIdx, pid: t2.pid }));
+    out.athletesN = athletes.length;
+    const pids = trackers.map(t2 => t2.pid).filter(v => v != null);
+    out.distinct = new Set(pids).size;
+    out.pass = pids.length >= 4 && out.distinct === pids.length && out.athletesN >= pids.length;
+    return out;
+  };
+
   // CV Lab entries on the main menu
   for (const b of document.querySelectorAll(".lab-row button[data-world]")) {
     b.addEventListener("click", () => {
       overlay.classList.add("hidden");
-      startWorldSim(b.dataset.world, b.dataset.cam || undefined);
+      startWorldSim(b.dataset.world, b.dataset.cam || undefined, b.dataset.n ? parseInt(b.dataset.n, 10) : undefined);
     });
   }
 
@@ -3654,13 +3684,15 @@
       worldSim.restorePose();
       let feetTxt = "";
       const tr0 = trackerFor(3) || trackerFor(2) || trackerFor(0);
-      if (tr0 && tr0.feet && worldSim.feetLog.length) {
+      if (tr0 && tr0.feet && tr0.feet.length && worldSim.feetLog.length) {
         const entry = worldSim.feetLog[worldSim.feetLog.length - 1];
         const a2 = worldSim.projAt(entry.t, entry.feet[0][0], 0.02, entry.feet[0][2]);
         const b2 = worldSim.projAt(entry.t, entry.feet[1][0], 0.02, entry.feet[1][2]);
         worldSim.restorePose();
-        const mxv = (tr0.feet[0].x + tr0.feet[1].x) / 2 * worldSim.W3 / PW;
-        const myv = (tr0.feet[0].y + tr0.feet[1].y) / 2 * worldSim.H3 / PH;
+        let fsx = 0, fsy = 0;
+        for (const f of tr0.feet) { fsx += f.x; fsy += f.y; }
+        const mxv = fsx / tr0.feet.length * worldSim.W3 / PW;
+        const myv = fsy / tr0.feet.length * worldSim.H3 / PH;
         feetTxt = ` · feet err ${Math.hypot(mxv - (a2.x + b2.x) / 2, myv - (a2.y + b2.y) / 2).toFixed(0)}px`;
       }
       netStatus(`🌍 ${envKey}/${camStyle || "handheld"} · anchor err ${(e / 4).toFixed(1)}px${feetTxt}`);

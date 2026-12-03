@@ -4,4 +4,7 @@
 # and Chrome (override path with CHROME=...).
 cd "$(dirname "$0")"
 [ -d node_modules ] || npm install --no-fund --no-audit >/dev/null
-exec node run.mjs
+node run.mjs || exit 1
+# end-to-end claim-flow check: tap each of 6 runners, roster must grow
+# to 6 athletes bound to 6 distinct person-tracks
+exec node probeclaim.mjs
