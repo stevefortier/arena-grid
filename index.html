@@ -108,6 +108,18 @@
   }
   #netPill.weak { color: var(--amber); border-color: rgba(255,201,61,.5); }
   #netPill.hidden { display: none; }
+  #crowdCtl {
+    position: fixed; left: 20px; top: 50%; z-index: 3;
+    display: flex; align-items: center; gap: 8px;
+    background: rgba(10,12,16,.78); border: 1px solid rgba(94,200,229,.4);
+    border-radius: 999px; padding: 6px 12px; font-size: 13px; color: var(--bone);
+  }
+  #crowdCtl.hidden { display: none; }
+  #crowdCtl button {
+    width: 28px; height: 28px; border-radius: 50%; border: none; cursor: pointer;
+    background: rgba(94,200,229,.25); color: var(--bone); font-size: 15px;
+  }
+  #crowdCtl span { min-width: 2ch; text-align: center; font-variant-numeric: tabular-nums; }
   #pocket {
     position: fixed; inset: 0; z-index: 20;
     display: flex; align-items: center; justify-content: center;
@@ -290,6 +302,7 @@
 <button id="hostBtn" title="host a LAN session">📡</button>
 <button id="pocketBtn" title="pocket mode">👖</button>
 <div id="netPill" class="hidden"></div>
+<div id="crowdCtl" class="hidden">👥 <button id="crowdMinus">−</button><span id="crowdN">2</span><button id="crowdPlus">+</button></div>
 <div id="pocket" class="hidden"><div id="pocketTxt"></div></div>
 
 <div id="stick"><div id="knob"></div></div>
@@ -1332,6 +1345,7 @@
       prevSmall = new Float32Array(curPyr[1].data.length);
     }
     prevSmall.set(curPyr[1].data);
+    personsTick();
     objTrack(curPyr);
     // warm-up: the first keyframe waits ~0.5s so the motion map has history
     if (!keyFeats.length) {
@@ -1525,6 +1539,7 @@
     actMap = null; prevL0 = null; segMask = null;
     frameDelta = null; prevFitT = null; prevSmall = null;
     refPyr = null; refFeats = []; refCorners = null; relocFlash = 0;
+    pTracks = []; pNextId = 1; maskRaw = null;
     resetObject();
   }
 
@@ -1648,6 +1663,209 @@
     tr.feet = cands.map(c => ({ x: c.x, y: c.y, grounded: groundedNow }));
     tr.feetFrame = procFrame;
   }
+
+  // =====================================================================
+  //  MULTI-PERSON TRACKING — objects, not keypoints. Per frame: person
+  //  DETECTIONS from connected components of the raw person-mask
+  //  (centroid, bbox, feet clusters, TWO-ZONE appearance signature:
+  //  torso + legs chroma). Tracks are matched to detections by an EXACT
+  //  global assignment (bitmask DP, optimal for <=8 people) over motion
+  //  + appearance + size — one person per track, by construction. When
+  //  blobs merge (occlusion), unmatched tracks COAST on floor-anchored
+  //  momentum until the split, then reclaim their detection.
+  // =====================================================================
+  let pTracks = [], pNextId = 1, pLabels = null;
+  function detectPersons() {
+    if (!maskRaw || !procRGBA) return [];
+    if (!pLabels || pLabels.length !== PW * PH) pLabels = new Int16Array(PW * PH);
+    pLabels.fill(0);
+    const dets = [], stack = [];
+    let label = 0;
+    for (let i = 0; i < maskRaw.length; i++) {
+      if (!maskRaw[i] || pLabels[i]) continue;
+      label++;
+      let area = 0, sx = 0, sy = 0, x0 = 1e9, x1 = -1, y0 = 1e9, y1 = -1;
+      stack.length = 0; stack.push(i); pLabels[i] = label;
+      while (stack.length) {
+        const j = stack.pop();
+        const x = j % PW, y = (j / PW) | 0;
+        area++; sx += x; sy += y;
+        if (x < x0) x0 = x; if (x > x1) x1 = x;
+        if (y < y0) y0 = y; if (y > y1) y1 = y;
+        if (x > 0 && maskRaw[j - 1] && !pLabels[j - 1]) { pLabels[j - 1] = label; stack.push(j - 1); }
+        if (x < PW - 1 && maskRaw[j + 1] && !pLabels[j + 1]) { pLabels[j + 1] = label; stack.push(j + 1); }
+        if (y > 0 && maskRaw[j - PW] && !pLabels[j - PW]) { pLabels[j - PW] = label; stack.push(j - PW); }
+        if (y < PH - 1 && maskRaw[j + PW] && !pLabels[j + PW]) { pLabels[j + PW] = label; stack.push(j + PW); }
+      }
+      if (area < 12) continue;
+      const cx = sx / area, cy = sy / area, midY = (y0 + y1) / 2;
+      let ur = 0, ug = 0, ub = 0, un = 0, lr = 0, lg = 0, lb = 0, ln2 = 0;
+      for (let y = y0; y <= y1; y += 2) for (let x = x0; x <= x1; x += 2) {
+        const j = y * PW + x;
+        if (pLabels[j] !== label) continue;
+        const k4 = j * 4;
+        if (y < midY) { ur += procRGBA[k4]; ug += procRGBA[k4 + 1]; ub += procRGBA[k4 + 2]; un++; }
+        else { lr += procRGBA[k4]; lg += procRGBA[k4 + 1]; lb += procRGBA[k4 + 2]; ln2++; }
+      }
+      const bandTop = Math.max(y0, y1 - Math.max(2, (y1 - y0) * 0.12));
+      const colsB = [];
+      for (let x = x0; x <= x1; x++) {
+        let hit = -1;
+        for (let y = y1; y >= bandTop; y--) if (pLabels[y * PW + x] === label) { hit = y; break; }
+        if (hit >= 0) colsB.push({ x, y: hit });
+      }
+      const feet = [];
+      if (colsB.length) {
+        let cur = [colsB[0]];
+        const cl = [cur];
+        for (let k = 1; k < colsB.length; k++) {
+          if (colsB[k].x - colsB[k - 1].x > 3) { cur = []; cl.push(cur); }
+          cur.push(colsB[k]);
+        }
+        cl.sort((a, b) => b.length - a.length);
+        for (const c2 of cl.slice(0, 2)) {
+          let fx = 0, fy = 0;
+          for (const p of c2) { fx += p.x; fy = Math.max(fy, p.y); }
+          feet.push({ x: fx / c2.length, y: fy });
+        }
+      }
+      dets.push({ x: cx, y: cy, x0, x1, y0, y1, area, h: y1 - y0 + 1, feet,
+        colU: un ? [ur / un, ug / un, ub / un] : null,
+        colL: ln2 ? [lr / ln2, lg / ln2, lb / ln2] : null });
+    }
+    return dets;
+  }
+  function sigDist(p, det) {
+    let d = 0, n = 0;
+    if (p.colU && det.colU) { d += chromaDist(det.colU, p.colU); n++; }
+    if (p.colL && det.colL) { d += chromaDist(det.colL, p.colL); n++; }
+    return n ? d / n : 0.12;
+  }
+  function stanceGrounded(obj, arenaPt) { // dwell-based, shared semantics
+    if (!arenaPt) return true;
+    const near = (q, r) => q && Math.hypot(arenaPt.x - q.x, arenaPt.y - q.y) < r * tile;
+    const nowMs = performance.now();
+    if (near(obj.stancePt, 0.5)) return true;
+    if (near(obj.candPt, 0.3)) {
+      if (nowMs - obj.candPt.t0 >= 80) { obj.stancePt = { x: obj.candPt.x, y: obj.candPt.y }; return true; }
+      return false;
+    }
+    obj.candPt = { x: arenaPt.x, y: arenaPt.y, t0: nowMs };
+    if (!near(obj.stancePt, 0.8)) obj.stancePt = null;
+    return false;
+  }
+  function personsTick() {
+    const dets = detectPersons();
+    if (!dets.length && !pTracks.length) return;
+    const nowF = procFrame;
+    for (const p of pTracks) { // predict via the floor transform
+      if (trackState === "locked" && lastT && p.keyPos && p.keyId === lastKeyAt) {
+        p.keyPos.x += p.vel.x; p.keyPos.y += p.vel.y;
+        const q = m3pt(lastT, p.keyPos.x, p.keyPos.y);
+        p.px = q.x; p.py = q.y;
+      } else { p.px = p.x; p.py = p.y; }
+    }
+    const nT = pTracks.length, nD = Math.min(8, dets.length);
+    const GATE = 1e5, SKIP = 46;
+    const cost = [];
+    for (let i2 = 0; i2 < nT; i2++) {
+      const p = pTracks[i2], row = [];
+      for (let j2 = 0; j2 < nD; j2++) {
+        const det = dets[j2];
+        const md = Math.hypot(det.x - p.px, det.y - p.py);
+        const maxMd = p.state === "occluded" ? 34 : 20;
+        const sd = sigDist(p, det);
+        if (md > maxMd || sd > 0.5) { row.push(GATE); continue; }
+        const hz = p.h ? Math.abs(det.h - p.h) / p.h : 0;
+        row.push(md + sd * 60 + hz * 14);
+      }
+      cost.push(row);
+    }
+    // exact assignment: DP over detection bitmask
+    const FULL = 1 << nD;
+    let dp = new Float64Array(FULL).fill(Infinity);
+    dp[0] = 0;
+    const choice = [];
+    for (let t2 = 0; t2 < nT; t2++) {
+      const nd2 = new Float64Array(FULL).fill(Infinity);
+      const ch2 = new Int8Array(FULL).fill(-2);
+      for (let m2 = 0; m2 < FULL; m2++) {
+        if (!isFinite(dp[m2])) continue;
+        if (dp[m2] + SKIP < nd2[m2]) { nd2[m2] = dp[m2] + SKIP; ch2[m2] = -1; }
+        for (let j2 = 0; j2 < nD; j2++) {
+          if (m2 & (1 << j2)) continue;
+          const c3 = cost[t2][j2];
+          if (c3 >= GATE) continue;
+          const m3b = m2 | (1 << j2);
+          if (dp[m2] + c3 < nd2[m3b]) { nd2[m3b] = dp[m2] + c3; ch2[m3b] = j2; }
+        }
+      }
+      dp = nd2; choice.push(ch2);
+    }
+    let bm = 0, bc = Infinity;
+    for (let m2 = 0; m2 < FULL; m2++) if (dp[m2] < bc) { bc = dp[m2]; bm = m2; }
+    const asg = new Int16Array(nT).fill(-1);
+    for (let t2 = nT - 1; t2 >= 0; t2--) {
+      const ch = choice[t2][bm];
+      if (ch >= 0) { asg[t2] = ch; bm &= ~(1 << ch); }
+    }
+    const usedDet = new Set();
+    for (let i2 = 0; i2 < nT; i2++) {
+      const p = pTracks[i2], j2 = asg[i2];
+      if (j2 >= 0) {
+        usedDet.add(j2);
+        const det = dets[j2];
+        p.x = det.x; p.y = det.y; p.h = det.h;
+        // grounded-ness: stance dwell on the contact centroid
+        let fcx = 0, fcy = 0;
+        for (const f of det.feet) { fcx += f.x; fcy += f.y; }
+        let grounded = true;
+        if (det.feet.length) {
+          fcx /= det.feet.length; fcy /= det.feet.length;
+          const M = procToScreenMat();
+          const sp = m3pt(M, fcx, fcy);
+          grounded = stanceGrounded(p, screenToArena(sp.x, sp.y));
+        }
+        p.feet = det.feet.map(f => ({ x: f.x, y: f.y, grounded }));
+        // appearance drifts slowly, only on clean assignments
+        for (const [zk, dz] of [["colU", det.colU], ["colL", det.colL]]) {
+          if (dz) {
+            if (p[zk]) for (let k = 0; k < 3; k++) p[zk][k] = p[zk][k] * 0.92 + dz[k] * 0.08;
+            else p[zk] = dz.slice();
+          }
+        }
+        p.state = "live"; p.lastSeen = nowF;
+        if (trackState === "locked" && lastT) {
+          const inv = m3inv(lastT);
+          if (inv) {
+            const nk = m3pt(inv, p.x, p.y);
+            if (p.keyPos && p.keyId === lastKeyAt) {
+              p.vel.x = p.vel.x * 0.6 + (nk.x - p.keyPos.x) * 0.4;
+              p.vel.y = p.vel.y * 0.6 + (nk.y - p.keyPos.y) * 0.4;
+            } else p.vel = { x: 0, y: 0 };
+            p.keyPos = nk; p.keyId = lastKeyAt;
+          }
+        }
+      } else {
+        // occlusion: coast on momentum; feet ride along, flagged airborne
+        p.state = "occluded";
+        const dxc = p.px - p.x, dyc = p.py - p.y;
+        p.x = p.px; p.y = p.py;
+        if (p.feet) p.feet = p.feet.map(f => ({ x: f.x + dxc, y: f.y + dyc, grounded: false }));
+      }
+    }
+    for (let j2 = 0; j2 < nD; j2++) { // births
+      if (usedDet.has(j2)) continue;
+      const det = dets[j2];
+      pTracks.push({ id: pNextId++, x: det.x, y: det.y, h: det.h,
+        colU: det.colU && det.colU.slice(), colL: det.colL && det.colL.slice(),
+        feet: det.feet.map(f => ({ x: f.x, y: f.y, grounded: true })),
+        vel: { x: 0, y: 0 }, keyPos: null, keyId: -1,
+        state: "live", lastSeen: nowF, born: nowF });
+    }
+    pTracks = pTracks.filter(p => nowF - p.lastSeen < 90);
+  }
+
   function poseAnchorProc(pose) { // torso centroid in proc coords
     if (!cam.videoWidth) return null;
     const k = PW / cam.videoWidth;
@@ -1717,6 +1935,15 @@
   function objTrack(cur) {
     const img = cur[0];
     for (const pick of pendingPicks) {
+      // a pick near a tracked PERSON binds to that person-track (objects,
+      // not patches); NCC template still captured as the fallback
+      let pid = null, pbest = 1e9;
+      for (const p of pTracks) {
+        if (p.state !== "live") continue;
+        const d = Math.hypot(p.x - pick.x, p.y - pick.y);
+        if (d < pbest) { pbest = d; pid = p.id; }
+      }
+      if (pbest > 26) pid = null;
       const ot = activeHalfSize(pick.x, pick.y);
       const x = Math.min(img.w - ot - 3, Math.max(ot + 2, pick.x));
       const y = Math.min(img.h - ot - 3, Math.max(ot + 2, pick.y));
@@ -1730,12 +1957,26 @@
         athleteIdx: pick.athleteIdx, state: "locked", miss: 0, ot, n,
         pos: { x, y }, prev: { x, y },
         tpl, tpl0, tm: st.mean, tn: st.norm, t0m: st.mean, t0n: st.norm,
-        c0: meanColorAt(x, y), gallery: [], gAt: 0,
+        c0: meanColorAt(x, y), gallery: [], gAt: 0, pid,
       });
       updateObjUI();
     }
     pendingPicks = [];
     for (const tr of trackers) {
+      // person-bound tracker: driven by the multi-person tracker directly
+      if (tr.pid != null) {
+        const p = pTracks.find(pp => pp.id === tr.pid);
+        if (p && procFrame - p.lastSeen < 60) {
+          tr.prev = tr.pos;
+          tr.pos = { x: p.x, y: p.y };
+          tr.feet = p.feet;
+          tr.feetFrame = procFrame;
+          tr.miss = 0;
+          if (tr.state !== "locked") { tr.state = "locked"; updateObjUI(); }
+          continue;
+        }
+        tr.pid = null; // person lost for good: fall back to appearance
+      }
       const o = tr.ot || OT;
       // search-center prediction. Preferred: FLOOR-ANCHORED coordinates —
       // the anchor's per-frame transform factors camera motion out
@@ -2916,17 +3157,39 @@
     const GT3 = camStyle === "handheld"
       ? [[-3.2, 0, -2.2], [3.2, 0, -2.2], [3.2, 0, 2.2], [-3.2, 0, 2.2]]
       : [[-6, 0, -4], [6, 0, -4], [6, 0, 4], [-6, 0, 4]];
-    const solPath = mod.crossing
-      ? [t => ({ x: 3.5 * Math.cos(t * 0.5), z: 2.4 * Math.sin(t * 0.5) }),
-         t => ({ x: -1.5 + 3.0 * Math.cos(t * 0.65 + 2), z: 0.5 + 2.2 * Math.sin(t * 0.65 + 2) })]
-      : camStyle === "handheld"
-      ? [t => ({ x: 2.2 * Math.cos(t * 0.45), z: 1.5 * Math.sin(t * 0.45) }),
-         t => ({ x: -4.5 + 1.2 * Math.cos(t * 0.6 + 2), z: 1.5 + 1.2 * Math.sin(t * 0.6 + 2) })]
-      : [t => ({ x: 3 * Math.cos(t * 0.5), z: 2.2 * Math.sin(t * 0.5) }),
-         t => ({ x: -5.5 + 1.8 * Math.cos(t * 0.7 + 2), z: 2 + 1.8 * Math.sin(t * 0.7 + 2) })];
-    const teamCol = mod.sameTeam ? [new T.Color(2.0, 0.45, 0.4), new T.Color(2.0, 0.45, 0.4)] : [new T.Color(2.0, 0.45, 0.4), new T.Color(0.4, 0.7, 2.2)];
+    const nSol = Math.max(1, Math.min(8, mod.n || 2));
+    let solPath;
+    if (nSol > 2) {
+      // N runners: lissajous orbits spread over the ground, neighbors cross
+      solPath = [];
+      for (let i = 0; i < nSol; i++) {
+        const cx2 = -6 + (i % 3) * 6, cz2 = -2.2 + Math.floor(i / 3) * 4;
+        const rx = 1.7 + (i % 4) * 0.35, rz = 1.3 + ((i + 1) % 3) * 0.4;
+        const w = 0.38 + (i % 5) * 0.09, ph = i * 1.31;
+        solPath.push(t => ({ x: cx2 + rx * Math.cos(t * w + ph), z: cz2 + rz * Math.sin(t * w * 1.3 + ph) }));
+      }
+    } else {
+      solPath = mod.crossing
+        ? [t => ({ x: 3.5 * Math.cos(t * 0.5), z: 2.4 * Math.sin(t * 0.5) }),
+           t => ({ x: -1.5 + 3.0 * Math.cos(t * 0.65 + 2), z: 0.5 + 2.2 * Math.sin(t * 0.65 + 2) })]
+        : camStyle === "handheld"
+        ? [t => ({ x: 2.2 * Math.cos(t * 0.45), z: 1.5 * Math.sin(t * 0.45) }),
+           t => ({ x: -4.5 + 1.2 * Math.cos(t * 0.6 + 2), z: 1.5 + 1.2 * Math.sin(t * 0.6 + 2) })]
+        : [t => ({ x: 3 * Math.cos(t * 0.5), z: 2.2 * Math.sin(t * 0.5) }),
+           t => ({ x: -5.5 + 1.8 * Math.cos(t * 0.7 + 2), z: 2 + 1.8 * Math.sin(t * 0.7 + 2) })];
+    }
+    const PALETTE = [
+      new T.Color(2.0, 0.45, 0.4), new T.Color(0.4, 0.7, 2.2), new T.Color(0.4, 1.9, 0.6),
+      new T.Color(1.9, 1.6, 0.3), new T.Color(1.8, 0.5, 1.8), new T.Color(0.4, 1.8, 1.8),
+      new T.Color(1.9, 1.0, 0.4), new T.Color(0.9, 0.9, 0.95),
+    ];
+    const teamCol = mod.sameTeam
+      ? [PALETTE[0], PALETTE[0]]
+      : mod.dupPairs // same-jersey PAIRS: appearance alone cannot tell them apart
+      ? Array.from({ length: nSol }, (_, i) => PALETTE[i % 3])
+      : Array.from({ length: nSol }, (_, i) => PALETTE[i % PALETTE.length]);
     const sols = [];
-    for (let i = 0; i < 2; i++) {
+    for (let i = 0; i < nSol; i++) {
       const m = T.SkeletonUtils.clone(CHAR3D.glbScene);
       m.traverse(o => {
         if (o.isMesh) {
@@ -2946,7 +3209,7 @@
     const feetLog = []; // exact skeletal ground truth, ring-buffered for lag scoring
     const tmpV = new T.Vector3();
     const world = {
-      canvas, renderer, GT3, solPath, feetLog, t3: 0,
+      canvas, renderer, GT3, solPath, feetLog, sols, nSol, t3: 0,
       projAt(t, wx, wy, wz) {
         camPose(t);
         const v = new T.Vector3(wx, wy, wz).project(vcam);
@@ -2957,7 +3220,7 @@
         world.t3 += 1 / 30;
         const t = world.t3;
         camPose(t);
-        for (let i = 0; i < 2; i++) {
+        for (let i = 0; i < nSol; i++) {
           const p = solPath[i](t), pp = solPath[i](t + 0.05);
           sols[i].m.position.set(p.x, 0, p.z);
           sols[i].m.rotation.y = Math.atan2(pp.x - p.x, pp.z - p.z);
@@ -2966,11 +3229,16 @@
         renderer.render(scene, vcam);
         // log the ACTUAL ankle-bone world positions (exact feet truth)
         if (sols[0].bones.length >= 2) {
-          const entry = { t, feet: [] };
-          for (const b of sols[0].bones.slice(0, 2)) {
-            b.getWorldPosition(tmpV);
-            entry.feet.push([tmpV.x, tmpV.y, tmpV.z]);
+          const entry = { t, feet: [], all: [] };
+          for (const sol of sols) {
+            const fp = [];
+            for (const b of sol.bones.slice(0, 2)) {
+              b.getWorldPosition(tmpV);
+              fp.push([tmpV.x, tmpV.y, tmpV.z]);
+            }
+            entry.all.push(fp);
           }
+          entry.feet = entry.all[0];
           feetLog.push(entry);
           if (feetLog.length > 30) feetLog.shift();
           if ((feetLog.length & 63) === 0 || Math.random() < 0.02) console.log("S8h", entry.feet[0][1].toFixed(2), entry.feet[1][1].toFixed(2));
@@ -2979,7 +3247,7 @@
         if (PH && PW) {
           if (!segMask) segMask = new Uint8Array(PW * PH);
           segMask.fill(0);
-          for (let i = 0; i < 2; i++) {
+          for (let i = 0; i < sols.length; i++) {
             const p = solPath[i](t);
             const hy = sols[i].hopY || 0; // the mask must RISE with the body
             const pf = world.projAt(t, p.x, hy + 0.02, p.z), phd = world.projAt(t, p.x, hy + 1.85, p.z);
@@ -3005,18 +3273,23 @@
   // ?world=<env> — interactive AR gym: the synthetic world becomes the
   // camera feed; calibrate and play normally, with a live ground-truth
   // overlay showing the true quad and the current anchor error
-  let worldSim = null;
-  async function startWorldSim(envKey, camStyle) {
+  let worldSim = null, worldSimTimer = null, worldSimCfg = null;
+  async function startWorldSim(envKey, camStyle, n) {
     testMode = "video"; // reuse footage-mode affordances (no IMU gate etc.)
     try { await loadChars3d(); } catch (e) {}
     if (!CHAR3D.ready) { netStatus("3d assets unavailable — open the hosted page", true); return; }
-    const world = build3DWorld(envKey, camStyle || "handheld");
+    if (worldSimTimer) { clearInterval(worldSimTimer); worldSimTimer = null; }
+    if (worldSim) { try { worldSim.dispose(); } catch (e) {} worldSim = null; }
+    worldSimCfg = { envKey, camStyle, n: Math.max(1, Math.min(8, n || 2)) };
+    const world = build3DWorld(envKey, camStyle || "handheld", { n: worldSimCfg.n });
     world.step();
-    setInterval(() => world.step(), 33);
+    worldSimTimer = setInterval(() => world.step(), 33);
     cam.srcObject = world.canvas.captureStream(30);
     cam.removeAttribute("src");
     await cam.play().catch(() => {});
     worldSim = world;
+    document.getElementById("crowdCtl").classList.remove("hidden");
+    document.getElementById("crowdN").textContent = worldSimCfg.n;
     enterAR({ models: false });
     setInterval(() => {
       if (!worldSim || !corners) return;
@@ -3157,6 +3430,112 @@
       pass: am < bars.am && amax < bars.amax && dm < bars.dm && dlost / dn < bars.dl && (!gN || gOK / gN >= (bars.gacc || 0.65) - 0.051),
       detail: `anchor mean ${am.toFixed(1)}px max ${amax.toFixed(1)} (<${bars.am}/<${bars.amax}) · feet mean ${dm.toFixed(1)}px (<${bars.dm}) lost ${(100*dlost/dn)|0}% (<${(bars.dl*100)|0}) · grounded-acc ${gN ? (100*gOK/gN)|0 : "-"}% (≥${((bars.gacc||0.65)*100)|0}) — ${envKey}/${camStyle}${mod && mod.sameTeam ? "/twins" : ""}` };
   }
+
+  // S11: CROWD IDENTITY — six runners (jersey colors shared by PAIRS, so
+  // appearance alone cannot separate everyone), four of them bound to
+  // trackers. Scored on identity retention against per-soldier skeletal
+  // truth: each tracker must stay closest to ITS OWN runner, not merely
+  // close to someone.
+  async function scenario3DCrowd(name, bars) {
+    testMode = "synth3d";
+    try {
+      await loadChars3d();
+      if (!CHAR3D.ready) throw new Error("not ready");
+    } catch (e) {
+      testMode = null;
+      return { name, pass: false, detail: "3d assets unavailable: " + (e && e.message) };
+    }
+    const N = 6, BOUND = 4;
+    const world = build3DWorld("pitch", "orbit", { n: N, dupPairs: true });
+    const { W3, H3, GT3, solPath } = world;
+    world.step();
+    let timer = setInterval(() => world.step(), 33);
+    cam.srcObject = world.canvas.captureStream(30);
+    cam.removeAttribute("src");
+    await cam.play().catch(() => {});
+    enterAR({ models: false });
+    await waitMs(400);
+    const setC = () => {
+      corners = GT3.map(p => { const v = world.projAt(world.t3, p[0], p[1], p[2]); return videoToScreen(v.x, v.y); });
+      world.restorePose();
+      computeH();
+    };
+    resetTracking();
+    const tL = performance.now();
+    while (trackState !== "locked" && performance.now() - tL < 7000) { setC(); await waitMs(50); }
+    await waitMs(600);
+    // wait for a frame where every bound target is well separated from
+    // EVERYONE else, then freeze and pick all four
+    const torso = (i, t) => { const p = solPath[i](t); const v = world.projAt(t, p.x, 1.15, p.z); world.restorePose(); return v; };
+    for (let w = 0; w < 60; w++) {
+      let minSep = 1e9;
+      for (let i = 0; i < BOUND; i++) {
+        const vi = torso(i, world.t3);
+        for (let j = 0; j < N; j++) {
+          if (j === i) continue;
+          const vj = torso(j, world.t3);
+          minSep = Math.min(minSep, Math.hypot(vi.x - vj.x, vi.y - vj.y));
+        }
+      }
+      if (minSep > 55) break;
+      await waitMs(200);
+    }
+    clearInterval(timer);
+    await waitMs(300);
+    for (let i = 0; i < BOUND; i++) {
+      const v = torso(i, world.t3);
+      pendingPicks.push({ x: v.x * PW / W3, y: v.y * PH / H3, athleteIdx: i });
+    }
+    await waitMs(500);
+    timer = setInterval(() => world.step(), 33);
+    // sample: per tracker, lag-windowed error vs OWN runner and vs the
+    // nearest OTHER runner — identity holds iff own <= other
+    let idOK = 0, idN = 0, lostN = 0, sampN = 0;
+    const ferr = [];
+    const sampler = setInterval(() => {
+      if (!world.feetLog.length) return;
+      for (let k = 0; k < BOUND; k++) {
+        sampN++;
+        const tr = trackerFor(k);
+        if (!tr || tr.state !== "locked") { lostN++; continue; }
+        let mx, my;
+        if (tr.feet && tr.feet.length && procFrame - tr.feetFrame <= 10) {
+          let sx3 = 0, sy3 = 0;
+          for (const f of tr.feet) { sx3 += f.x; sy3 += f.y; }
+          mx = sx3 / tr.feet.length * W3 / PW;
+          my = sy3 / tr.feet.length * H3 / PH;
+        } else { mx = tr.pos.x * W3 / PW; my = tr.pos.y * H3 / PH; }
+        let own = 1e9, other = 1e9;
+        for (const entry of world.feetLog) {
+          for (let j = 0; j < N; j++) {
+            const fp = entry.all[j];
+            if (!fp) continue;
+            const a2 = world.projAt(entry.t, fp[0][0], 0.02, fp[0][2]);
+            const b2 = world.projAt(entry.t, fp[1][0], 0.02, fp[1][2]);
+            const d = Math.hypot(mx - (a2.x + b2.x) / 2, my - (a2.y + b2.y) / 2);
+            if (j === k) own = Math.min(own, d);
+            else other = Math.min(other, d);
+          }
+        }
+        world.restorePose();
+        idN++;
+        if (own <= other) { idOK++; ferr.push(own); }
+      }
+    }, 150);
+    await waitMs(12000);
+    clearInterval(sampler);
+    clearInterval(timer);
+    for (let k = 0; k < BOUND; k++) removeTracker(k);
+    cam.srcObject = null;
+    world.dispose();
+    testMode = null;
+    const idAcc = idN ? idOK / idN : 0;
+    const fm = ferr.length ? ferr.reduce((a, b) => a + b, 0) / ferr.length : 1e9;
+    const lostF = sampN ? lostN / sampN : 1;
+    return { name,
+      pass: idAcc >= bars.id && fm < bars.dm && lostF < bars.dl,
+      detail: `identity ${(idAcc * 100).toFixed(0)}% (≥${(bars.id * 100) | 0}) · feet mean ${fm.toFixed(1)}px (<${bars.dm}) · lost ${(lostF * 100) | 0}% (<${(bars.dl * 100) | 0}) — 6 runners (paired jerseys), 4 tracked`};
+  }
   // S5: the real pipeline + real models on real broadcast footage —
   // the field must stay recruitable (no mask flood, anchor holds)
   async function scenarioFootage(name) {
@@ -3222,18 +3601,20 @@
   }
   async function runSelfTest() {
     const results = [];
-    results.push(testWarnInvariant());
-    results.push(testSegGates());
-    results.push(await scenario3DWorld("S9 3D world: parquet + furniture, handheld camera", "parquet", "handheld", { am: 17, amax: 32, dm: 20, dl: 0.15, gacc: 0.5 }));
-    results.push(await scenario3DWorld("S8 3D world: pitch, orbiting camera", "pitch", "orbit", { am: 10, amax: 20, dm: 20, dl: 0.15, gacc: 0.5 }));
-    results.push(await scenario3DWorld("S10 identity: same-team twins on crossing paths", "pitch", "orbit", { am: 10, amax: 20, dm: 24, dl: 0.2, gacc: 0.5 }, { sameTeam: true, crossing: true }));
-    results.push(await scenarioAnchor("S1 anchor under pan/rotate/zoom", 0, 9, 4, 14));
+    const done = r => { console.log(`[selftest] ${r.pass ? "PASS" : "FAIL"} ${r.name} — ${r.detail}`); return r; };
+    results.push(done(testWarnInvariant()));
+    results.push(done(testSegGates()));
+    results.push(done(await scenario3DWorld("S9 3D world: parquet + furniture, handheld camera", "parquet", "handheld", { am: 17, amax: 32, dm: 20, dl: 0.15, gacc: 0.5 })));
+    results.push(done(await scenario3DWorld("S8 3D world: pitch, orbiting camera", "pitch", "orbit", { am: 10, amax: 20, dm: 20, dl: 0.15, gacc: 0.5 })));
+    results.push(done(await scenario3DWorld("S10 identity: same-team twins on crossing paths", "pitch", "orbit", { am: 10, amax: 20, dm: 24, dl: 0.2, gacc: 0.5 }, { sameTeam: true, crossing: true })));
+    results.push(done(await scenario3DCrowd("S11 crowd: 6 runners, 4 tracked, paired jerseys", { id: 0.85, dm: 26, dl: 0.2 })));
+    results.push(done(await scenarioAnchor("S1 anchor under pan/rotate/zoom", 0, 9, 4, 14)));
     // movers cause brief occlusion wobble; thresholds carry real margin
-    results.push(await scenarioAnchor("S2 anchor with moving players", 2, 9, 8, 35));
-    results.push(await scenarioDoll("S3 doll tracking on moving camera", 8));
-    results.push(await scenarioReloc("S6 relocalization: same physical place after total loss"));
-    results.push(await scenarioFootage("S5 real footage: beach soccer anchoring"));
-    results.push(await scenarioPlayers("S7 static camera: players as dolls"));
+    results.push(done(await scenarioAnchor("S2 anchor with moving players", 2, 9, 8, 35)));
+    results.push(done(await scenarioDoll("S3 doll tracking on moving camera", 8)));
+    results.push(done(await scenarioReloc("S6 relocalization: same physical place after total loss")));
+    results.push(done(await scenarioFootage("S5 real footage: beach soccer anchoring")));
+    results.push(done(await scenarioPlayers("S7 static camera: players as dolls")));
     testMode = null;
     stopAR();
     const panel = document.createElement("div");
@@ -4189,6 +4570,27 @@
       ctx.restore();
     }
 
+    // multi-person tracks: id-labeled boxes, so you can SEE identities held
+    if (arMode && pTracks.length) {
+      const M = procToScreenMat();
+      const sc2 = M[0];
+      ctx.font = "bold 13px system-ui";
+      ctx.textAlign = "center";
+      for (const p of pTracks) {
+        const sp = m3pt(M, p.x, p.y);
+        const hw = (p.h || 16) * sc2 * 0.42, hh = (p.h || 16) * sc2 * 0.62;
+        const hue = (p.id * 137.5) % 360;
+        ctx.strokeStyle = p.state === "occluded" ? `hsla(${hue},80%,65%,0.35)` : `hsla(${hue},80%,65%,0.9)`;
+        ctx.lineWidth = 2;
+        if (p.state === "occluded") ctx.setLineDash([5, 5]);
+        ctx.strokeRect(sp.x - hw, sp.y - hh, hw * 2, hh * 2);
+        ctx.setLineDash([]);
+        ctx.fillStyle = `hsla(${hue},80%,65%,0.95)`;
+        ctx.fillText("P" + p.id, sp.x, sp.y - hh - 5);
+      }
+      ctx.textAlign = "left";
+    }
+
     // tracked-controller reticles (dolls and/or person)
     const reticles = [];
     if (arMode && humanMode && humanPos && humanState !== "off" && humanState !== "loading") {
@@ -4427,6 +4829,14 @@
     if (s.includes("NewWritableFile") || s.includes("IO error")) e.preventDefault();
   });
 
+  // crowd-size control for the world sims
+  document.getElementById("crowdMinus").addEventListener("click", () => {
+    if (worldSimCfg) startWorldSim(worldSimCfg.envKey, worldSimCfg.camStyle, worldSimCfg.n - 1);
+  });
+  document.getElementById("crowdPlus").addEventListener("click", () => {
+    if (worldSimCfg) startWorldSim(worldSimCfg.envKey, worldSimCfg.camStyle, worldSimCfg.n + 1);
+  });
+
   // clip library menu (populated at init: CLIPS lives in a later module)
   {
     const row = document.getElementById("clipRow");
@@ -4457,12 +4867,14 @@
   if (params.has("s8")) (async () => {
     const envK = params.get("s8") || "pitch";
     const styleK = params.get("cam") || (envK === "pitch" ? "orbit" : "handheld");
-    const r = await scenario3DWorld("S8 only", envK, styleK, { am: 18, amax: 30, dm: 20, dl: 0.15 }, params.has("twins") ? { sameTeam: true, crossing: true } : undefined);
+    const r = await scenario3DWorld("S8 only", envK, styleK, { am: 18, amax: 30, dm: 20, dl: 0.15 },
+      params.has("twins") ? { sameTeam: true, crossing: true }
+      : params.has("n") ? { n: parseInt(params.get("n"), 10), dupPairs: params.has("dup") } : undefined);
     console.log("S8RESULT", JSON.stringify(r));
     window.__selftest = [r];
   })();
   else if (params.has("selftest")) runSelfTest();
-  else if (params.has("world")) startWorldSim(params.get("world") || "parquet", params.get("cam"));
+  else if (params.has("world")) startWorldSim(params.get("world") || "parquet", params.get("cam"), parseInt(params.get("n") || "2", 10));
   else if (params.has("video")) startVideoTest(params.get("video") || SAMPLE_CLIP);
   else if (joinCode) joinGame(joinCode);
 })();

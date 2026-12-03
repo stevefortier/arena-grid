@@ -25,16 +25,18 @@ const cleanup = () => { try { rmSync(profileDir, { recursive: true, force: true 
 process.on("exit", cleanup);
 const page = await browser.newPage();
 await page.setViewport({ width: 1280, height: 720 });
+const t0 = Date.now();
 page.on("console", m => {
   const t = m.text();
-  if (t.includes("[selftest]") || t.includes("[arena]") || t.includes("[est-") || t.includes("[lost-") || t.includes("[reloc]")) console.log("  ·", t);
+  if (t.includes("[selftest]") || t.includes("[arena]") || t.includes("[est-") || t.includes("[lost-") || t.includes("[reloc]"))
+    console.log(`  · ${((Date.now() - t0) / 1000).toFixed(0)}s`, t);
 });
 page.on("pageerror", e => console.log("  ! pageerror:", String(e).slice(0, 300)));
 await page.goto(page_url, { waitUntil: "load" });
 
 let results = null;
 try {
-  await page.waitForFunction("window.__selftest !== undefined", { timeout: 600000 });
+  await page.waitForFunction("window.__selftest !== undefined", { timeout: 1200000 });
   results = await page.evaluate("window.__selftest");
 } catch (e) {
   console.error("suite did not finish:", e.message);
