@@ -1926,6 +1926,24 @@
       const ch = choice[t2][bm];
       if (ch >= 0) { asg[t2] = ch; bm &= ~(1 << ch); }
     }
+    // SPLIT SANITY: two tracks fresh out of the same scrum — if swapping
+    // their detections clearly improves the signature match, swap. At
+    // the split moment appearance outranks dragged predictions.
+    for (let i2 = 0; i2 < nT; i2++) {
+      if (asg[i2] < 0) continue;
+      const a = pTracks[i2];
+      if (nowF - (a.groupedAt || -99) > 20) continue;
+      for (let j2 = i2 + 1; j2 < nT; j2++) {
+        if (asg[j2] < 0) continue;
+        const b = pTracks[j2];
+        if (nowF - (b.groupedAt || -99) > 20) continue;
+        if (Math.hypot(a.px - b.px, a.py - b.py) > 26) continue;
+        const dA = dets[asg[i2]], dB = dets[asg[j2]];
+        const cur = sigDist(a, dA) + sigDist(b, dB);
+        const swp = sigDist(a, dB) + sigDist(b, dA);
+        if (swp + 0.08 < cur) { const t3 = asg[i2]; asg[i2] = asg[j2]; asg[j2] = t3; }
+      }
+    }
     const usedDet = new Set();
     for (let i2 = 0; i2 < nT; i2++) {
       const p = pTracks[i2], j2 = asg[i2];
@@ -1946,7 +1964,7 @@
           p.bb = { x0: p.x - hw2, x1: p.x + hw2, y0: p.y - hh2, y1: p.y + hh2 };
           const nearFeet = det.feet.filter(f => Math.abs(f.x - p.x) < (p.wB || 10) * 0.8);
           if (nearFeet.length) p.feet = nearFeet.map(f => ({ x: f.x, y: f.y, grounded: p.feet && p.feet[0] ? p.feet[0].grounded : true }));
-          p.state = "grouped"; p.lastSeen = nowF;
+          p.state = "grouped"; p.lastSeen = nowF; p.groupedAt = nowF;
           if (trackState === "locked" && lastT && p.keyPos && p.keyId === lastKeyAt) {
             const inv2 = m3inv(lastT);
             if (inv2) p.keyPos = m3pt(inv2, p.x, p.y);
@@ -2016,6 +2034,7 @@
           if (bx != null) p.x = p.x * 0.4 + bx * 0.6;
           p.x = Math.max(g.x0 - 1, Math.min(g.x1 + 1, p.x)); // stay inside the blob
           p.y = Math.max(g.y0 - 1, Math.min(g.y1 + 1, p.y));
+          p.groupedAt = nowF;
           p.state = "grouped";
           p.lastSeen = nowF; // visibly in the group — not dying
           // write the localized position back into keyframe space so the
