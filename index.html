@@ -340,8 +340,8 @@
     <button class="mini" data-world="parquet">🌍 Parquet</button>
     <button class="mini" data-world="asphalt">🌍 Asphalt</button>
     <button class="mini" data-world="pitch" data-cam="orbit">🌍 Pitch·orbit</button>
-    <button class="mini" id="clipBtn">🎬 Soccer clip</button>
   </div>
+  <div class="btn-row lab-row" id="clipRow"></div>
 </div>
 
 <script>
@@ -2370,10 +2370,19 @@
       startWorldSim(b.dataset.world, b.dataset.cam || undefined);
     });
   }
-  document.getElementById("clipBtn").addEventListener("click", () => {
-    overlay.classList.add("hidden");
-    startVideoTest(SAMPLE_CLIP);
-  });
+  {
+    const row = document.getElementById("clipRow");
+    CLIPS.forEach(c => {
+      const b = document.createElement("button");
+      b.className = "mini";
+      b.textContent = c.label;
+      b.addEventListener("click", () => {
+        overlay.classList.add("hidden");
+        startVideoTest(c.url, c.a, c.b);
+      });
+      row.appendChild(b);
+    });
+  }
 
   // =====================================================================
   //  CV TEST HARNESS
@@ -2385,6 +2394,15 @@
   // =====================================================================
   const SAMPLE_CLIP = "https://upload.wikimedia.org/wikipedia/commons/transcoded/d/da/2021-08-29_-_FIFA_Beach_Soccer_World_Cup_-_Match_31_-_Switzerland_v_Senegal_-_No%C3%ABl_Ott_scores_a_penalty_kick.webm/2021-08-29_-_FIFA_Beach_Soccer_World_Cup_-_Match_31_-_Switzerland_v_Senegal_-_No%C3%ABl_Ott_scores_a_penalty_kick.webm.480p.vp9.webm";
   let testMode = null; // null | "video" | "synth"
+  const CLIPS = [
+    { label: "🏖 Penalty I", url: null /* SAMPLE_CLIP, set below */, a: 0.1, b: null },
+    { label: "🏖 Penalty II", url: "https://upload.wikimedia.org/wikipedia/commons/transcoded/7/7e/2021-08-29_-_FIFA_Beach_Soccer_World_Cup_-_Match_32_-_Russian_Football_Union_v_Japan_-_Akaguma_scores_a_penalty_kick.ogv/2021-08-29_-_FIFA_Beach_Soccer_World_Cup_-_Match_32_-_Russian_Football_Union_v_Japan_-_Akaguma_scores_a_penalty_kick.ogv.480p.vp9.webm", a: 0.1, b: null },
+    { label: "🏖 Final minute", url: "https://upload.wikimedia.org/wikipedia/commons/transcoded/7/75/2021-08-29_-_FIFA_Beach_Soccer_World_Cup_-_Match_32_-_Russian_Football_Union_v_Japan_-_The_last_minute.ogv/2021-08-29_-_FIFA_Beach_Soccer_World_Cup_-_Match_32_-_Russian_Football_Union_v_Japan_-_The_last_minute.ogv.480p.vp9.webm", a: 2, b: 41 },
+    { label: "🏫 Dirt pitch (static)", url: "https://upload.wikimedia.org/wikipedia/commons/transcoded/a/aa/FOOTBALL_TRAINING_AT_ST._MICHAEL_PRIMARY_SCHOOL_OBAN.ogv/FOOTBALL_TRAINING_AT_ST._MICHAEL_PRIMARY_SCHOOL_OBAN.ogv.480p.vp9.webm", a: 4, b: 166 },
+    { label: "🏟 Futsal (wide cam)", url: null /* CLIP2, set below */, a: 1500, b: 1565 },
+  ];
+  let vidWin = { a: 0.05, b: null };
+  CLIPS[0].url = SAMPLE_CLIP;
   let kfPromotions = 0, weakFrames = 0, procN = 0;
 
   let vidReversing = false;
@@ -2393,29 +2411,36 @@
   // keeps the content continuous in both directions (test mode only)
   function pingPong() {
     if (testMode !== "video" || !cam.duration) return;
+    const hi = Math.min(vidWin.b || Infinity, cam.duration - 0.15);
+    const lo = Math.max(0.05, vidWin.a || 0.05);
     if (!vidReversing) {
-      if (!cam.paused && cam.currentTime >= cam.duration - 0.15) {
+      if (!cam.paused && cam.currentTime >= hi) {
         vidReversing = true;
         cam.pause();
       }
     } else {
-      cam.currentTime = Math.max(0.05, cam.currentTime - 0.066);
-      if (cam.currentTime <= 0.1) {
+      cam.currentTime = Math.max(lo, cam.currentTime - 0.066);
+      if (cam.currentTime <= lo + 0.05) {
         vidReversing = false;
         cam.play().catch(() => {});
       }
     }
   }
-  function startVideoTest(src) {
+  function startVideoTest(src, a, b) {
     testMode = "video";
+    vidWin = { a: a || 0.05, b: b || null };
     cam.crossOrigin = "anonymous";
     cam.srcObject = null;
     cam.src = src;
     cam.loop = false; cam.muted = true;
     setInterval(pingPong, 50);
-    // staging phase: freeze on the first frame so anchors can be placed
-    // on a still image; Start Match presses play
-    cam.addEventListener("loadeddata", () => { cam.pause(); updateVidCtl(); }, { once: true });
+    // staging phase: freeze on the clip's start frame so anchors can be
+    // placed on a still image; Start Match presses play
+    cam.addEventListener("loadeddata", () => {
+      cam.pause();
+      if (vidWin.a > 0.2) cam.currentTime = vidWin.a;
+      updateVidCtl();
+    }, { once: true });
     cam.play().catch(() => {});
     enterAR({ models: true });
     document.getElementById("vidCtl").classList.remove("hidden");
@@ -2693,6 +2718,7 @@
   // No ground truth, so three proxies: tracker survival, no teleports,
   // and agreement with the pose model's independent person detections.
   const CLIP2 = "https://upload.wikimedia.org/wikipedia/commons/transcoded/e/e1/Liga_FUTVE_Futsal_Fem_2026_-_Tigres_Futsal_Club_vs_UDC_La_Castellana.webm/Liga_FUTVE_Futsal_Fem_2026_-_Tigres_Futsal_Club_vs_UDC_La_Castellana.webm.480p.vp9.webm";
+  CLIPS[4].url = CLIP2;
   async function scenarioPlayers(name) {
     testMode = "footage";
     try {
