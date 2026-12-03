@@ -522,8 +522,26 @@
       const Mi = m3inv(procToScreenMat());
       if (Mi) {
         const p = m3pt(Mi, e.clientX, e.clientY);
-        pendingPicks.push({ x: p.x, y: p.y, athleteIdx: 0 });
-        hostPicking = false;
+        // CLAIM FLOW: tapping people binds successive athletes — the
+        // one-device stand-in for each player selecting themselves on
+        // the host's feed. Tapping a non-person spot keeps the classic
+        // single-doll pick for athlete 0.
+        const claimed = new Set(trackers.map(t2 => t2.pid).filter(v => v != null));
+        const onPerson = pTracks.some(pp => pp.state === "live" && !claimed.has(pp.id) && pp.bb &&
+          p.x >= pp.bb.x0 - 2 && p.x <= pp.bb.x1 + 2 && p.y >= pp.bb.y0 - 2 && p.y <= pp.bb.y1 + 2);
+        let slot = 0;
+        if (onPerson && typeof athletes !== "undefined" && athletes.length) {
+          while (slot < athletes.length &&
+                 (trackerFor(slot) || pendingPicks.some(q => q.athleteIdx === slot))) slot++;
+          if (slot >= athletes.length) slot = 0;
+        }
+        pendingPicks.push({ x: p.x, y: p.y, athleteIdx: slot });
+        // stay in claim mode while unbound athletes AND unclaimed people remain
+        const boundN = trackers.length + pendingPicks.length;
+        const liveN = pTracks.filter(pp => pp.state === "live").length;
+        hostPicking = onPerson &&
+          typeof athletes !== "undefined" && boundN < athletes.length && boundN < liveN;
+        updateObjUI();
       }
       return;
     }
@@ -2218,7 +2236,7 @@
   }
   function updateObjUI() {
     const btn = document.getElementById("objBtn");
-    if (btn) btn.textContent = (!trackerFor(0) && !hostPicking) ? "🎯" : "✕";
+    if (btn) btn.textContent = (!trackers.length && !hostPicking) ? "🎯" : "✕";
     const sb = document.getElementById("snapBtn");
     if (sb) { sb.textContent = objSnap ? "🧲" : "🏃"; sb.classList.toggle("on", objSnap); }
     if (!objPill) return;
@@ -2236,7 +2254,10 @@
     const lost = trackers.filter(t => t.state === "lost").length;
     if (hostPicking) {
       objPill.classList.remove("hidden");
-      objPill.textContent = "tap the object you want to control with";
+      const liveN = pTracks.filter(pp => pp.state === "live").length;
+      objPill.textContent = liveN
+        ? `tap each player to bind them — ${trackers.length} bound · ${liveN} visible`
+        : "tap the object you want to control with";
       objPill.classList.add("weak");
     } else if (trackers.length) {
       objPill.classList.remove("hidden");
@@ -2252,8 +2273,8 @@
   }
   document.getElementById("objBtn").addEventListener("click", () => {
     if (!arMode) return;
-    if (!trackerFor(0) && !hostPicking) { hostPicking = true; }
-    else { hostPicking = false; removeTracker(0); }
+    if (!trackers.length && !hostPicking) { hostPicking = true; }
+    else { hostPicking = false; trackers = []; }
     updateObjUI();
   });
   document.getElementById("snapBtn").addEventListener("click", () => {
