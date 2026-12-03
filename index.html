@@ -1816,6 +1816,7 @@
         usedDet.add(j2);
         const det = dets[j2];
         p.x = det.x; p.y = det.y; p.h = det.h;
+        p.bb = { x0: det.x0, x1: det.x1, y0: det.y0, y1: det.y1 };
         // grounded-ness: stance dwell on the contact centroid
         let fcx = 0, fcy = 0;
         for (const f of det.feet) { fcx += f.x; fcy += f.y; }
@@ -1858,6 +1859,7 @@
       if (usedDet.has(j2)) continue;
       const det = dets[j2];
       pTracks.push({ id: pNextId++, x: det.x, y: det.y, h: det.h,
+        bb: { x0: det.x0, x1: det.x1, y0: det.y0, y1: det.y1 },
         colU: det.colU && det.colU.slice(), colL: det.colL && det.colL.slice(),
         feet: det.feet.map(f => ({ x: f.x, y: f.y, grounded: true })),
         vel: { x: 0, y: 0 }, keyPos: null, keyId: -1,
@@ -1935,15 +1937,21 @@
   function objTrack(cur) {
     const img = cur[0];
     for (const pick of pendingPicks) {
-      // a pick near a tracked PERSON binds to that person-track (objects,
-      // not patches); NCC template still captured as the fallback
-      let pid = null, pbest = 1e9;
+      // a pick ON a tracked PERSON binds to that person-track (objects,
+      // not patches); NCC template still captured as the fallback.
+      // Anywhere inside the person's box counts — people tap the body,
+      // not the mathematical centroid. One person per athlete.
+      const claimed = new Set(trackers.map(t2 => t2.pid).filter(v => v != null));
+      let pid = null, pbest = 1e9, psig = null;
       for (const p of pTracks) {
-        if (p.state !== "live") continue;
+        if (p.state !== "live" || claimed.has(p.id)) continue;
+        const inBox = p.bb && pick.x >= p.bb.x0 - 2 && pick.x <= p.bb.x1 + 2 &&
+                      pick.y >= p.bb.y0 - 2 && pick.y <= p.bb.y1 + 2;
         const d = Math.hypot(p.x - pick.x, p.y - pick.y);
-        if (d < pbest) { pbest = d; pid = p.id; }
+        const eff = inBox ? Math.min(d, 10) : d;
+        if (eff < pbest) { pbest = eff; pid = p.id; psig = { colU: p.colU && p.colU.slice(), colL: p.colL && p.colL.slice() }; }
       }
-      if (pbest > 26) pid = null;
+      if (pbest > 26) { pid = null; psig = null; }
       const ot = activeHalfSize(pick.x, pick.y);
       const x = Math.min(img.w - ot - 3, Math.max(ot + 2, pick.x));
       const y = Math.min(img.h - ot - 3, Math.max(ot + 2, pick.y));
@@ -1957,7 +1965,7 @@
         athleteIdx: pick.athleteIdx, state: "locked", miss: 0, ot, n,
         pos: { x, y }, prev: { x, y },
         tpl, tpl0, tm: st.mean, tn: st.norm, t0m: st.mean, t0n: st.norm,
-        c0: meanColorAt(x, y), gallery: [], gAt: 0, pid,
+        c0: meanColorAt(x, y), gallery: [], gAt: 0, pid, psig,
       });
       updateObjUI();
     }
@@ -1972,10 +1980,37 @@
           tr.feet = p.feet;
           tr.feetFrame = procFrame;
           tr.miss = 0;
+          // keep the identity signature fresh (lighting drifts)
+          if (p.colU) tr.psig = { colU: p.colU.slice(), colL: p.colL && p.colL.slice() };
           if (tr.state !== "locked") { tr.state = "locked"; updateObjUI(); }
           continue;
         }
-        tr.pid = null; // person lost for good: fall back to appearance
+        tr.pid = null; // track died — but we remember WHO they were
+      }
+      // RE-IDENTIFICATION: the person's track died (left frame, model
+      // outage). Find them again by remembered jersey signature near the
+      // last known spot — and only when the match is UNAMBIGUOUS, so a
+      // same-jersey teammate can't be grabbed by mistake.
+      if (tr.pid == null && tr.psig) {
+        const claimed2 = new Set(trackers.map(t2 => t2.pid).filter(v => v != null));
+        let best = null, bd = 1e9, b2 = 1e9;
+        for (const p of pTracks) {
+          if (p.state !== "live" || claimed2.has(p.id)) continue;
+          const sd = (chromaDist(p.colU, tr.psig.colU) + chromaDist(p.colL, tr.psig.colL)) / 2;
+          const dist = Math.hypot(p.x - tr.pos.x, p.y - tr.pos.y);
+          if (sd > 0.16 || dist > 60) continue;
+          const score = sd * 100 + dist * 0.3;
+          if (score < bd) { b2 = bd; bd = score; best = p; }
+          else if (score < b2) b2 = score;
+        }
+        if (best && b2 - bd > 8) {
+          tr.pid = best.id;
+          tr.prev = tr.pos;
+          tr.pos = { x: best.x, y: best.y };
+          tr.feet = best.feet; tr.feetFrame = procFrame; tr.miss = 0;
+          if (tr.state !== "locked") { tr.state = "locked"; updateObjUI(); }
+          continue;
+        }
       }
       const o = tr.ot || OT;
       // search-center prediction. Preferred: FLOOR-ANCHORED coordinates —
@@ -3522,7 +3557,12 @@
         if (own <= other) { idOK++; ferr.push(own); }
       }
     }, 150);
-    await waitMs(12000);
+    await waitMs(6000);
+    // TOTAL OUTAGE: every person track dies (as if the model hiccuped).
+    // All ids are reborn — bound controllers must RE-IDENTIFY their
+    // own runner from the remembered signatures, not grab a neighbor.
+    pTracks = [];
+    await waitMs(6000);
     clearInterval(sampler);
     clearInterval(timer);
     for (let k = 0; k < BOUND; k++) removeTracker(k);
