@@ -2244,7 +2244,9 @@
           if (p.state !== "live" || claimed2.has(p.id)) continue;
           const sd = sigPairDist(p.colU, p.colL, tr.psig.colU, tr.psig.colL);
           const dist = Math.hypot(p.x - tr.pos.x, p.y - tr.pos.y);
-          if (sd > 0.16 || dist > 40) continue;
+          // a near-CERTAIN signature match may recover from anywhere —
+          // a stolen tracker can end up far from its real player
+          if (sd > 0.16 || dist > (sd <= 0.08 ? 120 : 40)) continue;
           const score = sd * 100 + dist * 0.3;
           if (score < bd) { b2 = bd; bd = score; best = p; }
           else if (score < b2) b2 = score;
