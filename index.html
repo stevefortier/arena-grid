@@ -2370,19 +2370,7 @@
       startWorldSim(b.dataset.world, b.dataset.cam || undefined);
     });
   }
-  {
-    const row = document.getElementById("clipRow");
-    CLIPS.forEach(c => {
-      const b = document.createElement("button");
-      b.className = "mini";
-      b.textContent = c.label;
-      b.addEventListener("click", () => {
-        overlay.classList.add("hidden");
-        startVideoTest(c.url, c.a, c.b);
-      });
-      row.appendChild(b);
-    });
-  }
+
 
   // =====================================================================
   //  CV TEST HARNESS
@@ -4431,6 +4419,21 @@
     const s = String(e.reason && e.reason.message || e.reason);
     if (s.includes("NewWritableFile") || s.includes("IO error")) e.preventDefault();
   });
+
+  // clip library menu (populated at init: CLIPS lives in a later module)
+  {
+    const row = document.getElementById("clipRow");
+    CLIPS.forEach(c => {
+      const b = document.createElement("button");
+      b.className = "mini";
+      b.textContent = c.label;
+      b.addEventListener("click", () => {
+        overlay.classList.add("hidden");
+        startVideoTest(c.url, c.a, c.b);
+      });
+      row.appendChild(b);
+    });
+  }
 
   reset();
   requestAnimationFrame(frame);
