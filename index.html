@@ -4649,8 +4649,92 @@
     }
     return 0;
   }
+  // ---- Graceful pattern endings ----
+  // A pattern never gets cut mid-wave. One warning-length before its
+  // minimum duration runs out, we look ahead and pick the most natural
+  // place to finish, in order of preference:
+  //  1. QUIET — the next moment no tile burns: end right there.
+  //  2. RUN-OFF — waves already in flight finish travelling off the board,
+  //     but no new wave may spawn: past the end, a tile may only ignite if
+  //     a neighbour is burning (fronts propagate, fresh spawns don't).
+  //  3. LOOP DONE — lava-floor patterns that are never quiet end when they
+  //     return to their starting state, or else at their own round change
+  //     (the moment the pattern itself jumps), or else at their calmest.
+  // The run-off is simulated once into a table, and every lookahead (the
+  // yellow warnings, the AI's planning) reads it, so warnings stay exact:
+  // nothing turns yellow for a burn that will never come.
+  const PAT_MIN_DUR = 11;    // earliest a pattern may start finishing (s)
+  const PAT_EXTRA_MAX = 8;   // how long past that we'll look for a natural end (s)
+  const PAT_DRAIN_MAX = 3;   // longest acceptable run-off (s)
+  const PAT_SPS = 30;        // end-search / run-off samples per real second
+  let patEnd = null;         // pattern-time the pattern stops spawning burns
+  let drainTab = null, drainLen = 0, drainStep = 1;
+  function patF(i, c, r, t) {
+    if (patEnd === null || t < patEnd) return curPat.f(c, r, t);
+    const k = Math.floor((t - patEnd) / drainStep);
+    return k < drainLen && drainTab[k * NT + i] === 1;
+  }
+  function floorState(f, t) {
+    const s = new Uint8Array(NT);
+    for (let i = 0; i < NT; i++) s[i] = f(i % COLS, (i / COLS) | 0, t) ? 1 : 0;
+    return s;
+  }
+  function hamming(a, b) { let n = 0; for (let i = 0; i < NT; i++) n += a[i] !== b[i]; return n; }
+  // the run-off from t0, or null if it doesn't die out within maxSteps
+  function simulateRunoff(f, s0, t0, step, maxSteps) {
+    const tab = new Uint8Array(maxSteps * NT);
+    tab.set(s0);
+    for (let k = 1; k < maxSteps; k++) {
+      const t = t0 + k * step, prev = (k - 1) * NT, cur = k * NT;
+      let n = 0;
+      for (let i = 0; i < NT; i++) {
+        const c = i % COLS, r = (i / COLS) | 0;
+        if (!f(c, r, t)) continue;
+        let ok = tab[prev + i];
+        for (let dr = -1; dr <= 1 && !ok; dr++) for (let dc = -1; dc <= 1 && !ok; dc++) {
+          const cc = c + dc, rr = r + dr;
+          if (cc >= 0 && cc < COLS && rr >= 0 && rr < ROWS) ok = tab[prev + rr * COLS + cc];
+        }
+        if (ok) { tab[cur + i] = 1; n++; }
+      }
+      if (!n) return { tab, len: k };
+    }
+    return null;
+  }
+  function choosePatEnd(f, from, tempo) {
+    const step = tempo / PAT_SPS, N = PAT_EXTRA_MAX * PAT_SPS;
+    const states = [], counts = [];
+    for (let k = 0; k <= N; k++) {
+      const s = floorState(f, from + k * step);
+      let n = 0; for (let i = 0; i < NT; i++) n += s[i];
+      if (n === 0) return { t: from + k * step, kind: "quiet", tab: null, len: 0, step };
+      states.push(s); counts.push(n);
+    }
+    // 2. run-off from the start of each dip in the burn count, earliest first
+    for (let k = 0, sims = 0; k <= N && sims < 10; k++) {
+      if (!(k === 0 || counts[k] < counts[k - 1]) || (k < N && counts[k] > counts[k + 1])) continue;
+      sims++;
+      const ro = simulateRunoff(f, states[k], from + k * step, step, PAT_DRAIN_MAX * PAT_SPS);
+      if (ro) return { t: from + k * step, kind: "runoff", tab: ro.tab, len: ro.len, step };
+    }
+    // 3. a completed loop: back to the state the pattern started in
+    const s0 = floorState(f, 0);
+    for (let k = 0; k <= N; k++) {
+      if (hamming(states[k], s0) <= 2) return { t: from + k * step, kind: "loop", tab: null, len: 0, step };
+    }
+    // ...or the pattern's own round change (its biggest instant jump)
+    let bk = -1, bj = Math.round(NT * 0.15);
+    for (let k = 1; k <= N; k++) {
+      const j = hamming(states[k - 1], states[k]);
+      if (j > bj) { bj = j; bk = k; }
+    }
+    if (bk >= 0) return { t: from + bk * step, kind: "round", tab: null, len: 0, step };
+    // ...or, failing all that, its calmest moment
+    let mk = 0;
+    for (let k = 1; k <= N; k++) if (counts[k] < counts[mk]) mk = k;
+    return { t: from + mk * step, kind: "calmest", tab: null, len: 0, step };
+  }
   function directFloor(dt) {
-    const PAT_DUR = 13;
     const tempo = speed * TEMPO;
     if (calm) {
       calmT -= dt;
@@ -4663,7 +4747,7 @@
         setPhase(tiles[i], soon ? "warn" : "idle", dt, soon);
       }
       if (calmT <= 0) {
-        calm = false; patT = 0;
+        calm = false; patT = 0; patEnd = null;
         patCursor = (patCursor + 1) % patOrder.length;
         curPat = next; patCount++;
         // the floor keeps accelerating — sooner or later it wins
@@ -4673,16 +4757,26 @@
       return;
     }
     patT += dt * tempo;
-    if (patT >= PAT_DUR * tempo) { calm = true; calmT = CALM_GAP; curPatEnded(); return; }
+    if (patEnd === null && patT >= (PAT_MIN_DUR - WARN) * tempo) {
+      // decided a full warning ahead, so the lookahead never previews
+      // burns past the end that won't happen
+      const e = choosePatEnd(curPat.f, PAT_MIN_DUR * tempo, tempo);
+      drainTab = e.tab; drainLen = e.len; drainStep = e.step;
+      patEnd = e.t;
+    }
+    if (patEnd !== null && patT >= patEnd + drainLen * drainStep) {
+      calm = true; calmT = CALM_GAP; curPatEnded(); return;
+    }
     for (let i = 0; i < NT; i++) {
       const c = i % COLS, r = (i / COLS) | 0;
       const tl = tiles[i];
-      if (curPat.f(c, r, patT)) {
+      const f = (cc, rr, t) => patF(i, cc, rr, t);
+      if (f(c, r, patT)) {
         // EARLY RELEASE: a long burn that is about to end goes dark one full
         // warning ahead of schedule, so the next refuge opens while the old
         // one is still only warning — escape is always possible. Short flash
         // burns (younger than 0.5s) run their natural course.
-        const endingSoon = !curPat.f(c, r, patT + WARN * tempo);
+        const endingSoon = !f(c, r, patT + WARN * tempo);
         if (tl.rel || (endingSoon && tl.phase === "burn" && tl.t >= 0.5)) {
           tl.rel = true;
           setPhase(tl, "idle", dt, 0);
@@ -4692,7 +4786,7 @@
         continue;
       }
       tl.rel = false;
-      const soon = warnScan(curPat.f, c, r, patT, WARN * tempo);
+      const soon = warnScan(f, c, r, patT, WARN * tempo);
       setPhase(tl, soon ? "warn" : "idle", dt, soon);
     }
   }
@@ -4795,7 +4889,7 @@
           if (curPat && !calm) {
             // peek into the pattern's future: tiles that stay safe score high
             for (let k = 1; k <= a.skill.depth; k++) {
-              if (curPat.f(c, rr, patT + k * 0.7 * step)) s -= 20 / k;
+              if (patF(i, c, rr, patT + k * 0.7 * step)) s -= 20 / k;
             }
           }
           s -= d * 6; // closer is better
